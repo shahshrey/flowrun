@@ -32,7 +32,7 @@ jobs:
           - { os: ubuntu-22.04, name: flowrun-linux-x86_64 }
           - { os: ubuntu-22.04-arm, name: flowrun-linux-aarch64 }
           - { os: macos-15-intel, name: flowrun-macos-x86_64 }
-          - { os: macos-latest, name: flowrun-macos-aarch64 }
+          - { os: macos-15, name: flowrun-macos-aarch64 }
           - { os: windows-latest, name: flowrun-windows-x86_64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
