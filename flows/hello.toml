@@ -1,0 +1,30 @@
+flow = "hello"
+description = "Write a short greeting for {{name}}, then count its words"
+
+[vars]
+name = "world"
+
+# Step 1: an agent step. The agent writes a file; a check script decides whether the step passed.
+[[steps]]
+id = "write-greeting"
+title = "Write a greeting for {{name}}"
+agent = "writer"
+prompt = """
+Write a friendly two-sentence greeting addressed to {{name}} into the file $RUN_DIR/work/hello.md
+(your current directory is $RUN_DIR/work, so ./hello.md is the same file). Plain text, no heading.
+"""
+
+[steps.check]
+command = ["checks/file_has_words.py", "{{run_dir}}/work/hello.md", "--min=5"]
+max_attempts = 2   # a failed check re-runs the agent with the check output as feedback
+timeout = "30s"
+
+# Step 2: a command step. No agent; exit 0 = pass, exit 75 = retry, else fail.
+[[steps]]
+id = "count-words"
+title = "Count the greeting's words"
+after = ["write-greeting"]
+
+[steps.run]
+command = ["scripts/word_count.py", "{{run_dir}}/work/hello.md", "{{run_dir}}/stats.json"]
+timeout = "1m"

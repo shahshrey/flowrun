@@ -1,0 +1,62 @@
+flow = "batch"
+description = "Plan {{count}} short notes on {{theme}}, write each one in its own item run, then summarize"
+
+[vars]
+theme = "everyday physics"
+count = { default = "3", pattern = "^[1-5]$", description = "How many notes (1-5)" }
+
+[[steps]]
+id = "plan"
+title = "Pick {{count}} topics"
+agent = "writer"
+group = "notes"
+on_fail = "stop_group"
+prompt = """
+Pick {{count}} different, specific topics about {{theme}}. Write $RUN_DIR/items.json as
+{"items": [{"slug": "<lowercase-hyphen-slug>", "topic": "<one-line topic>"}, ...]}
+with exactly {{count}} entries and unique slugs.
+"""
+
+[steps.check]
+command = ["checks/items_ok.py", "{{run_dir}}/items.json", "--count={{count}}"]
+max_attempts = 2
+timeout = "30s"
+
+# Run batch-item once for each entry of items.json, 2 at a time.
+[[steps]]
+id = "write-notes"
+title = "Write every note"
+after = ["plan"]
+group = "notes"
+
+[steps.for_each]
+flow = "batch-item"
+items = "{{run_dir}}/items.json"
+items_key = "items"
+item_vars = { slug = "{slug}", topic = "{topic}", out_dir = "{{run_dir}}/notes" }
+count = "{{count}}"
+max_items = 5
+parallel = 2
+on_item_fail = "continue"   # one failed note soft-fails the batch; "stop" skips the rest
+
+# Group barrier: settles once all `group = "notes"` members finish.
+[[steps]]
+id = "notes"
+title = "Notes group"
+after = ["write-notes"]
+kind = "group"
+
+# Cleanup: runs after the `notes` group settles, pass or fail (and even after an abort).
+[[steps]]
+id = "summary"
+title = "Summarize the batch"
+after = ["notes"]
+cleanup = "notes"
+
+[steps.run]
+command = ["scripts/summarize.py", "{{run_dir}}/notes", "{{run_dir}}/summary.md"]
+timeout = "1m"
+
+[steps.retry]
+max_attempts = 2
+on_fail = "continue"   # a failed summary never fails the flow

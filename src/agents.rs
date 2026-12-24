@@ -1,0 +1,1019 @@
+//! Agent providers, step prompts and the contained process runner.
+//!
+//! Providers: claude (Claude Code CLI, prompt on stdin, JSON result, session ids),
+//! codex (OpenAI Codex CLI, prompt on stdin, JSONL thread_id, exec/resume),
+//! copilot (GitHub Copilot CLI, prompt as argument or via a file behind a .cmd shim),
+//! command (any argv, prompt on stdin).
+//! Every child runs in its own kill-on-close Job Object (Windows), created CREATE_SUSPENDED,
+//! assigned, then resumed; fail closed (ContainmentError) unless FLOW_ALLOW_UNCONTAINED=1.
+use crate::err::{Error, R};
+use crate::pyfmt::{self, head, read_text_lossy, repr, tail, tail_bytes, with_suffix};
+use serde_json::Value as J;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const PROVIDERS: &[&str] = &["claude", "codex", "copilot", "command"];
+pub const MAX_ARG_PROMPT: usize = 24_000;
+pub const KILL_WAIT: f64 = 10.0;
+
+/// Validate that a provider name is supported.
+pub fn check_provider_policy(provider: &str, _environ: Option<&HashMap<String, String>>) -> R<()> {
+    if !PROVIDERS.contains(&provider) {
+        return Err(Error::Policy(format!(
+            "unknown provider {}; choose from {}",
+            repr(provider),
+            PROVIDERS.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentSpec {
+    pub name: String,
+    pub provider: String,
+    pub role: String,
+    pub model: String,
+    pub effort: String,
+    pub max_parallel: i64,
+    pub timeout: f64,
+    pub max_budget_usd: f64,
+    pub command: Vec<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl AgentSpec {
+    #[allow(dead_code)]
+    pub fn new(name: &str, provider: &str, role: &str) -> AgentSpec {
+        AgentSpec {
+            name: name.into(),
+            provider: provider.into(),
+            role: role.into(),
+            model: String::new(),
+            effort: String::new(),
+            max_parallel: 2,
+            timeout: 3600.0,
+            max_budget_usd: 0.0,
+            command: vec![],
+            extra_args: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentResult {
+    pub rc: i64,
+    pub session_id: Option<String>,
+    pub cost_usd: J,
+    pub timed_out: bool,
+    #[allow(dead_code)]
+    pub log_path: PathBuf,
+    pub summary: String,
+}
+
+fn tget<'a>(t: &'a toml::Table, k: &str) -> Option<&'a toml::Value> {
+    t.get(k)
+}
+
+fn tnum(v: Option<&toml::Value>, default: f64) -> R<f64> {
+    match v {
+        None => Ok(default),
+        Some(toml::Value::Integer(i)) => Ok(*i as f64),
+        Some(toml::Value::Float(f)) => Ok(*f),
+        Some(toml::Value::Boolean(b)) => Ok(*b as i64 as f64),
+        Some(toml::Value::String(s)) => s.trim().parse().map_err(|_| Error::Other(format!("could not convert string to float: {}", repr(s)))),
+        Some(o) => Err(Error::Other(format!("float() argument must be a string or a real number, not {}", crate::flow::trepr(o)))),
+    }
+}
+
+fn truthy(v: Option<&toml::Value>) -> bool {
+    match v {
+        None => false,
+        Some(toml::Value::String(s)) => !s.is_empty(),
+        Some(toml::Value::Integer(i)) => *i != 0,
+        Some(toml::Value::Float(f)) => *f != 0.0,
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(toml::Value::Array(a)) => !a.is_empty(),
+        Some(toml::Value::Table(t)) => !t.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn str_list(v: Option<&toml::Value>) -> Vec<String> {
+    match v {
+        Some(toml::Value::Array(a)) => a.iter().map(crate::flow::tstr).collect(),
+        Some(x) if truthy(Some(x)) => vec![crate::flow::tstr(x)],
+        _ => vec![],
+    }
+}
+
+/// <agents dir>/agents.toml + <name>.md role prompts -> specs (in file order).
+pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_override: Option<&[String]>) -> R<Vec<AgentSpec>> {
+    let cfg_path = agents_dir.join("agents.toml");
+    let text = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| Error::Other(format!("{}: {}", py_oserror(&e), repr(&pyfmt::pstr(&cfg_path)))))?;
+    let cfg: toml::Table = toml::from_str(&text).map_err(|e| Error::Other(format!("{}: {}", cfg_path.display(), e.to_string().trim_end())))?;
+    let empty = toml::Table::new();
+    let default = cfg.get("default").and_then(|v| v.as_table()).unwrap_or(&empty);
+    let providers = cfg.get("providers").and_then(|v| v.as_table()).unwrap_or(&empty);
+    let mut out = vec![];
+    if let Some(agents) = cfg.get("agents").and_then(|v| v.as_table()) {
+        for (name, spec) in agents {
+            let mut merged = default.clone();
+            if let Some(t) = spec.as_table() {
+                for (k, v) in t {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            let role_file = agents_dir.join(format!("{name}.md"));
+            if !role_file.exists() {
+                return Err(Error::Other(format!("agent {name}: role prompt {} missing", role_file.display())));
+            }
+            let configured_provider = tget(&merged, "provider").map(crate::flow::tstr).unwrap_or_else(|| "claude".into());
+            let provider = match provider_override.filter(|s| !s.is_empty()) {
+                Some(p) => p.to_string(),
+                None => configured_provider.clone(),
+            };
+            check_provider_policy(&provider, None)?; // fail before any run row exists
+            let switched = provider != configured_provider;
+            let prov = providers.get(&provider).and_then(|v| v.as_table()).unwrap_or(&empty);
+            let pick = |k: &str| -> String {
+                if switched {
+                    if truthy(prov.get(k)) {
+                        crate::flow::tstr(&prov[k])
+                    } else {
+                        String::new()
+                    }
+                } else if truthy(merged.get(k)) {
+                    crate::flow::tstr(&merged[k])
+                } else if truthy(prov.get(k)) {
+                    crate::flow::tstr(&prov[k])
+                } else {
+                    String::new()
+                }
+            };
+            let role = std::fs::read(&role_file)?;
+            let role = String::from_utf8(role).map_err(|e| Error::Other(format!("{}: {e}", role_file.display())))?;
+            let budget = if truthy(merged.get("max_budget_usd")) { tnum(merged.get("max_budget_usd"), 0.0)? } else { 0.0 };
+            let max_parallel = tnum(merged.get("max_parallel"), 2.0)? as i64;
+            if max_parallel < 1 {
+                return Err(Error::Other(format!("agent {name}: max_parallel must be at least 1, got {max_parallel}")));
+            }
+            out.push(AgentSpec {
+                name: name.clone(),
+                provider: provider.clone(),
+                role: pyfmt::universal_newlines(role),
+                model: pick("model"),
+                effort: pick("effort"),
+                max_parallel,
+                timeout: tnum(merged.get("timeout_s"), 3600.0)?,
+                max_budget_usd: budget,
+                command: match command_override {
+                    Some(c) if !c.is_empty() => c.to_vec(),
+                    _ => str_list(merged.get("command")),
+                },
+                extra_args: str_list(prov.get("args")),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub const PROTOCOL: &str = "## How this step works (flowrun)
+- You are running ONE step of an automated flow. Do exactly that step and nothing else.
+- These environment variables are already set in every shell you open:
+  FLOW_HOME (project root), RUN_DIR (this run's directory), RUN_JSON ($RUN_DIR/run.json),
+  PY (the Python to use for every script), FLOWRUN (the flowrun binary, records the result).
+  Shell variables you set do not persist between tool calls; the variables above always exist.
+- Shell: bash (git-bash on Windows). Quote paths: \"$RUN_DIR/...\". Run Python as \"$PY\" -X utf8 -I <script>.
+- When you finish, record the result as your LAST action, in its own command:
+    \"$FLOWRUN\" done pass
+    \"$FLOWRUN\" done retry <short_reason>   (network, rate limit, tool timeout)
+    \"$FLOWRUN\" done fail <short_reason>    (bad input, missing resource: retrying cannot help)
+  Never record pass for a failed step. A check script runs after pass and decides if the step
+  really passed; if it fails you get this step again with its output. Fix only what it names.
+- Never publish, send or deploy anything unless the step itself says to. Never print secrets,
+  cookies or tokens.
+- Edit only the files the step names.
+- Never run wide filesystem searches (find /, find ~, a whole drive); use the paths the step gives.
+";
+
+/// Python str.strip() (whitespace).
+pub fn pystrip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
+/// `protocol`: flowrun.toml protocol_file text, replacing the generic PROTOCOL block.
+pub fn build_prompt(spec: &AgentSpec, title: &str, prompt: &str, feedback: &str, attempt: i64, continuing: bool,
+                    protocol: Option<&str>) -> String {
+    let mut parts: Vec<String> = vec![];
+    if !continuing {
+        parts.push(pystrip(&spec.role).to_string());
+        parts.push(protocol.unwrap_or(PROTOCOL).to_string());
+    } else {
+        parts.push("Next step of the same flow, same rules as before (record the result with \"$FLOWRUN\" done pass|retry|fail ... as your last action).".into());
+    }
+    parts.push(format!("## Step: {title}{}", if attempt > 1 { format!(" (attempt {attempt})") } else { String::new() }));
+    parts.push(pystrip(prompt).to_string());
+    if !feedback.is_empty() {
+        parts.push(format!("## The check failed on the previous attempt. Fix exactly this:\n{}", tail(pystrip(feedback), 6000)));
+    }
+    parts.join("\n\n") + "\n"
+}
+
+// ---------------------------------------------------------------- exe resolution
+pub fn is_shim(exe: &str) -> bool {
+    cfg!(windows) && {
+        let l = exe.to_lowercase();
+        l.ends_with(".cmd") || l.ends_with(".bat")
+    }
+}
+
+fn access_ok(p: &Path) -> bool {
+    match std::fs::metadata(p) {
+        Ok(m) if !m.is_dir() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+static WHICH_CACHE: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);
+
+/// shutil.which(name, path=path) (Python 3.12+ semantics on Windows: cwd first, PATHEXT).
+pub fn which(name: &str, path: Option<&str>) -> Option<String> {
+    let has_dir = name.contains('/') || (cfg!(windows) && (name.contains('\\') || name.contains(':')));
+    if has_dir {
+        return access_ok(Path::new(name)).then(|| name.to_string());
+    }
+    let key = (name.to_string(), path.unwrap_or("").to_string());
+    if let Some(hit) = WHICH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)).cloned() {
+        if access_ok(Path::new(&hit)) {
+            return Some(hit);
+        }
+    }
+    let path_s = match path {
+        Some(p) => p.to_string(),
+        None => std::env::var("PATH").unwrap_or_default(),
+    };
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut dirs: Vec<String> = path_s.split(sep).filter(|d| !d.is_empty()).map(|d| d.to_string()).collect();
+    let mut files = vec![name.to_string()];
+    if cfg!(windows) {
+        if std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none() {
+            dirs.insert(0, ".".into());
+        }
+        let pathext = std::env::var("PATHEXT").ok().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC".into());
+        let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+        let up = name.to_uppercase();
+        files = exts.iter().map(|e| format!("{name}{e}")).collect();
+        if exts.iter().any(|e| up.ends_with(&e.to_uppercase())) {
+            files.insert(0, name.to_string());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for d in dirs {
+        let norm = if cfg!(windows) { d.to_lowercase() } else { d.clone() };
+        if !seen.insert(norm) {
+            continue;
+        }
+        for f in &files {
+            let p = Path::new(&d).join(f);
+            if access_ok(&p) {
+                let s = pyfmt::pstr(&p);
+                WHICH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, s.clone());
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Full path of an executable; an npm .cmd shim resolves to the native .exe it launches when that
+/// .exe IS the CLI (same stem). Never to node.exe.
+pub fn resolve_exe(name: &str, path: Option<&str>) -> String {
+    let exe = which(name, path).unwrap_or_else(|| name.to_string());
+    if is_shim(&exe) {
+        let text = match std::fs::read(&exe) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(_) => return exe,
+        };
+        let p = Path::new(&exe);
+        let want = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        for cap in shim_targets(&text) {
+            let real = p.parent().unwrap_or(Path::new("")).join(&cap);
+            let stem = real.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if stem == want && real.exists() {
+                return pyfmt::pstr(&real);
+            }
+        }
+    }
+    exe
+}
+
+/// re.finditer(r'"%(?:dp0|~dp0)%\\?([^"%]+\.exe)"', text, re.I) group 1
+fn shim_targets(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some(off) = lower[i..].find("\"%") {
+        let at = i + off + 2;
+        i = at;
+        let rest = &lower[at..];
+        let skip = if rest.starts_with("dp0%") {
+            4
+        } else if rest.starts_with("~dp0%") {
+            5
+        } else {
+            continue;
+        };
+        let mut s = at + skip;
+        if lower[s..].starts_with('\\') {
+            s += 1;
+        }
+        let end = lower[s..].find(['"', '%']).map(|e| s + e);
+        if let Some(e) = end {
+            if lower.as_bytes()[e] == b'"' && e > s + 4 && lower[s..e].ends_with(".exe") {
+                out.push(text[s..e].to_string());
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- process runner
+/// Python's OSError str for an io::Error: "[WinError N] Message" / "[Errno N] message".
+pub fn py_oserror(e: &std::io::Error) -> String {
+    let full = e.to_string();
+    let msg = match full.rfind(" (os error ") {
+        Some(i) => full[..i].to_string(),
+        None => full,
+    };
+    match e.raw_os_error() {
+        Some(c) if cfg!(windows) => format!("[WinError {c}] {msg}"),
+        Some(c) => format!("[Errno {c}] {msg}"),
+        None => msg,
+    }
+}
+
+#[allow(dead_code)]
+pub fn allow_uncontained() -> bool {
+    std::env::var("FLOW_ALLOW_UNCONTAINED").map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+pub struct Proc {
+    pub child: Child,
+    #[cfg(windows)]
+    pub job: Option<crate::sys::Job>,
+    #[cfg(not(windows))]
+    pub job: Option<()>,
+}
+
+fn exit_code(st: ExitStatus) -> i64 {
+    #[cfg(windows)]
+    {
+        st.code().map(|c| c as u32 as i64).unwrap_or(-1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        st.code().map(|c| c as i64).or(st.signal().map(|s| -(s as i64))).unwrap_or(-1)
+    }
+}
+
+/// Wait up to `secs` for the child; Some(rc) once it exited.
+pub fn wait_timeout(child: &mut Child, secs: f64) -> Option<i64> {
+    if let Ok(Some(st)) = child.try_wait() {
+        return Some(exit_code(st));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let ms = if secs <= 0.0 { 0 } else { ((secs * 1000.0).ceil() as u64).min(0xFFFF_FFFE) as u32 };
+        crate::sys::wait_handle(child.as_raw_handle() as crate::sys::Handle, ms);
+        child.try_wait().ok().flatten().map(exit_code)
+    }
+    #[cfg(not(windows))]
+    {
+        let end = Instant::now() + Duration::from_secs_f64(secs.max(0.0));
+        let mut sleep_ms = 5u64;
+        loop {
+            if let Ok(Some(st)) = child.try_wait() {
+                return Some(exit_code(st));
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            sleep_ms = (sleep_ms * 2).min(25);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn killpg(pid: u32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid > 0 {
+        unsafe {
+            kill(-(pid as i32), sig);
+        }
+    }
+}
+
+/// Kill proc and its children, bounded: TerminateJobObject/taskkill on Windows; SIGTERM then SIGKILL to -pgid on Unix.
+pub fn kill_tree(p: &mut Proc) {
+    #[cfg(windows)]
+    {
+        if p.job.is_none() && matches!(p.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if let Some(j) = &p.job {
+            j.terminate();
+            if wait_timeout(&mut p.child, 2.0).is_some() {
+                return;
+            }
+        }
+        if let Ok(mut tk) = Command::new("taskkill").args(["/F", "/T", "/PID", &p.child.id().to_string()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        {
+            if wait_timeout(&mut tk, 15.0).is_none() {
+                let _ = tk.kill();
+                let _ = tk.wait();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pgid = p.child.id();
+        killpg(pgid, 15); // SIGTERM first for graceful shutdown
+        if wait_timeout(&mut p.child, 1.0).is_none() {
+            killpg(pgid, 9); // SIGKILL whole process group
+        } else {
+            // Reap any remaining grandchildren in the process group
+            killpg(pgid, 9);
+            return;
+        }
+    }
+    if wait_timeout(&mut p.child, KILL_WAIT).is_some() {
+        return;
+    }
+    let _ = p.child.kill();
+}
+
+/// Spawn with the whole process tree contained (Windows Job Object; POSIX: own process group).
+pub fn popen_contained(mut cmd: Command) -> R<Proc> {
+    #[cfg(windows)]
+    {
+        use crate::sys::{win, Job};
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        let job = match Job::kill_on_close() {
+            Ok(j) => Some(j),
+            Err(err) => {
+                if !allow_uncontained() {
+                    return Err(Error::Containment(format!(
+                        "process containment failed: cannot create a kill-on-close Job Object (winerror {err}); set FLOW_ALLOW_UNCONTAINED=1 to override")));
+                }
+                None
+            }
+        };
+        cmd.creation_flags(win::CREATE_NEW_PROCESS_GROUP | win::CREATE_SUSPENDED);
+        let mut child = cmd.spawn().map_err(|e| Error::Other(py_oserror(&e)))?;
+        let h = child.as_raw_handle() as crate::sys::Handle;
+        let mut job = job;
+        if let Some(j) = &job {
+            if let Err(err) = j.assign(h) {
+                job = None; // closes the handle
+                if !allow_uncontained() {
+                    // Still suspended: it never ran. Terminate it and fail closed.
+                    let _ = child.kill();
+                    let _ = wait_timeout(&mut child, KILL_WAIT);
+                    return Err(Error::Containment(format!(
+                        "process containment failed: AssignProcessToJobObject failed (winerror {err}); the child was terminated before it ran; set FLOW_ALLOW_UNCONTAINED=1 to override")));
+                }
+            }
+        }
+        if !crate::sys::resume_process(h) {
+            match &job {
+                Some(j) => {
+                    j.terminate();
+                }
+                None => {
+                    let _ = child.kill();
+                }
+            }
+        }
+        Ok(Proc { child, job })
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        let child = cmd.spawn().map_err(|e| Error::Other(py_oserror(&e)))?;
+        Ok(Proc { child, job: None })
+    }
+}
+
+pub struct ProcResult {
+    pub rc: i64,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+fn append(log: &Path, data: &[u8]) {
+    if let Ok(mut f) = OpenOptions::new().append(true).create(true).open(log) {
+        let _ = f.write_all(data);
+    }
+}
+
+/// A temp file holding the prompt, deleted when the last handle closes (stdin is a FILE, never a
+/// pipe: a child that does not read stdin can never block the timeout / abort loop).
+fn stdin_file(text: &str) -> R<File> {
+    let dir = std::env::temp_dir();
+    let p = dir.join(format!("flowrun-stdin-{:016x}.tmp", pyfmt::rand_u64()));
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(7).custom_flags(0x0400_0000 /* DELETE_ON_CLOSE */).attributes(0x100 /* TEMPORARY */);
+    }
+    let mut f = o.open(&p)?;
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&p);
+    f.write_all(text.as_bytes())?;
+    f.flush()?;
+    f.seek(SeekFrom::Start(0))?;
+    Ok(f)
+}
+
+/// Run cmd; returns (rc, stdout, stderr, timed_out). Both streams are kept in log_path. The whole
+/// process tree is killed on timeout or when abort_check() turns true. Error::Containment when
+/// the Windows Job Object cannot be established (nothing ran).
+pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, String)], cwd: &Path, timeout: f64,
+                   log_path: &Path, abort_check: Option<&dyn Fn() -> bool>) -> R<ProcResult> {
+    if let Some(p) = log_path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let joined = cmd.join(" ");
+    if abort_check.is_some_and(|f| f()) {
+        append(log_path, format!("\n=== {} not started (abort requested): {}\n", pyfmt::ymd_hms(pyfmt::now()), head(&joined, 500)).as_bytes());
+        return Ok(ProcResult { rc: -1, stdout: String::new(), stderr: "not started: abort requested".into(), timed_out: false });
+    }
+    let path_env = env.iter().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" }).map(|(_, v)| v.as_str());
+    let exe = resolve_exe(&cmd[0], path_env);
+    let out_path = with_suffix(log_path, ".out");
+    let err_path = with_suffix(log_path, ".err");
+    let stdin = match stdin_text {
+        Some(t) => Some(stdin_file(t)?),
+        None => None,
+    };
+    append(log_path, format!("\n=== {} $ {}\n", pyfmt::ymd_hms(pyfmt::now()), head(&joined, 500)).as_bytes());
+    let result = (|| -> R<ProcResult> {
+        let out = File::create(&out_path)?;
+        let err = File::create(&err_path)?;
+        let mut c = Command::new(&exe);
+        c.args(&cmd[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd)
+            .stdin(match stdin {
+                Some(f) => Stdio::from(f),
+                None => Stdio::null(),
+            })
+            .stdout(out)
+            .stderr(err);
+        let mut p = match popen_contained(c) {
+            Ok(p) => p,
+            Err(e @ Error::Containment(_)) => {
+                append(log_path, format!("=== not run: {e}\n").as_bytes());
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs_f64(timeout.max(0.0));
+        let mut timed_out = false;
+        // Probe once before waiting: a short process must not finish (and pass) after an abort
+        // that was already requested.
+        let aborted = abort_check.is_some_and(|f| f());
+        if aborted {
+            kill_tree(&mut p);
+            if Instant::now() > deadline {
+                timed_out = true;
+            }
+        }
+        if !aborted {
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    kill_tree(&mut p);
+                    break;
+                }
+                let remaining = (deadline - now).as_secs_f64();
+                if wait_timeout(&mut p.child, remaining.min(0.2)).is_some() {
+                    // returns the moment the child exits: one that exits after its deadline timed out
+                    if Instant::now() > deadline {
+                        timed_out = true;
+                    }
+                    break;
+                }
+                if abort_check.is_some_and(|f| f()) || crate::sys::force_quit() {
+                    kill_tree(&mut p);
+                    break;
+                }
+            }
+        }
+        let rc = match wait_timeout(&mut p.child, KILL_WAIT) {
+            Some(rc) => rc,
+            None => {
+                timed_out = true;
+                -9
+            }
+        };
+        // The step is over: nothing it started may outlive it.
+        if p.job.is_some() {
+            kill_tree(&mut p);
+        } else {
+            #[cfg(unix)]
+            killpg(p.child.id(), 9);
+        }
+        drop(p); // closes the job handle (KILL_ON_JOB_CLOSE)
+        let stdout = read_text_lossy(&out_path).unwrap_or_default();
+        let stderr = read_text_lossy(&err_path).unwrap_or_default();
+        let mut buf = Vec::with_capacity(stdout.len().min(200_000) + stderr.len().min(50_000) + 64);
+        buf.extend_from_slice(b"--- stdout\n");
+        buf.extend_from_slice(tail_bytes(stdout.as_bytes(), 200_000));
+        buf.extend_from_slice(b"\n--- stderr\n");
+        buf.extend_from_slice(tail_bytes(stderr.as_bytes(), 50_000));
+        buf.extend_from_slice(format!("\n=== exit {rc}{}\n", if timed_out { " (timeout)" } else { "" }).as_bytes());
+        append(log_path, &buf);
+        Ok(ProcResult { rc, stdout, stderr, timed_out })
+    })();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    result
+}
+
+/// (argv, stdin text) for one agent turn.
+pub fn agent_command(spec: &AgentSpec, prompt: &str, session_id: &str, resume: bool, prompt_file: &Path) -> R<(Vec<String>, Option<String>)> {
+    match spec.provider.as_str() {
+        "claude" => {
+            let mut cmd: Vec<String> = ["claude", "-p", "--output-format", "json", "--dangerously-skip-permissions",
+                                        "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"].iter().map(|s| s.to_string()).collect();
+            cmd.extend([if resume { "--resume" } else { "--session-id" }.to_string(), session_id.to_string()]);
+            if !spec.model.is_empty() {
+                cmd.extend(["--model".into(), spec.model.clone()]);
+            }
+            if !spec.effort.is_empty() {
+                cmd.extend(["--effort".into(), spec.effort.clone()]);
+            }
+            if spec.max_budget_usd != 0.0 {
+                cmd.extend(["--max-budget-usd".into(), pyfmt::float_repr(spec.max_budget_usd)]);
+            }
+            cmd.extend(spec.extra_args.iter().cloned());
+            Ok((cmd, Some(prompt.to_string())))
+        }
+        "codex" => {
+            let mut cmd: Vec<String> = vec!["codex".into(), "exec".into()];
+            if resume {
+                cmd.push("resume".into());
+            }
+            cmd.extend([
+                "--json".into(),
+                "--skip-git-repo-check".into(),
+                "--dangerously-bypass-approvals-and-sandbox".into(),
+            ]);
+            if !spec.model.is_empty() {
+                cmd.extend(["--model".into(), spec.model.clone()]);
+            }
+            if !spec.effort.is_empty() {
+                cmd.extend(["-c".into(), format!("model_reasoning_effort={}", spec.effort)]);
+            }
+            cmd.extend(spec.extra_args.iter().cloned());
+            if resume {
+                cmd.push(session_id.to_string());
+            }
+            cmd.push("-".into());
+            Ok((cmd, Some(prompt.to_string())))
+        }
+        "copilot" => {
+            let mut cmd: Vec<String> = ["copilot", "--yolo", "--no-ask-user", "--session-id", session_id, "--no-auto-update",
+                                        "--disable-builtin-mcps"].iter().map(|s| s.to_string()).collect();
+            if !spec.model.is_empty() {
+                cmd.extend(["--model".into(), spec.model.clone()]);
+            }
+            if !spec.effort.is_empty() {
+                cmd.extend(["--reasoning-effort".into(), spec.effort.clone()]);
+            }
+            cmd.extend(spec.extra_args.iter().cloned());
+            let shim = is_shim(&resolve_exe("copilot", std::env::var("PATH").ok().as_deref()));
+            let mut p = prompt.to_string();
+            if shim || prompt.chars().count() > MAX_ARG_PROMPT {
+                pyfmt::write_text(prompt_file, prompt)?;
+                p = format!("Your full instructions for this step are in the file {}. Read the whole file first, then follow it exactly.",
+                            pyfmt::posix(pyfmt::pstr(prompt_file)));
+            }
+            cmd.extend(["-p".into(), p]);
+            Ok((cmd, None))
+        }
+        "command" => {
+            if spec.command.is_empty() {
+                return Err(Error::Other(format!("agent {}: provider=command needs command = [...]", spec.name)));
+            }
+            let mut cmd = spec.command.clone();
+            cmd.extend(["--session".into(), session_id.into()]);
+            if resume {
+                cmd.push("--resume".into());
+            }
+            Ok((cmd, Some(prompt.to_string())))
+        }
+        p => Err(Error::Other(format!("agent {}: unknown provider {}", spec.name, repr(p)))),
+    }
+}
+
+/// (session id, cost, short summary) from the provider's stdout.
+pub fn parse_result(spec: &AgentSpec, stdout: &str) -> (Option<String>, J, String) {
+    if spec.provider == "claude" {
+        for line in pystrip(stdout).lines().rev() {
+            if let Ok(J::Object(d)) = serde_json::from_str::<J>(line) {
+                if d.contains_key("session_id") {
+                    let sid = match &d["session_id"] {
+                        J::Null => None,
+                        J::String(s) => Some(s.clone()),
+                        o => Some(pyfmt::json_str(o)),
+                    };
+                    let res = d.get("result").map(pyfmt::json_str).unwrap_or_default();
+                    return (sid, d.get("total_cost_usd").cloned().unwrap_or(J::Null), tail(&res, 1500).to_string());
+                }
+            }
+        }
+    } else if spec.provider == "codex" {
+        let mut sid: Option<String> = None;
+        let mut last_msg: Option<String> = None;
+        for line in pystrip(stdout).lines() {
+            if let Ok(J::Object(d)) = serde_json::from_str::<J>(line) {
+                if d.get("type").and_then(J::as_str) == Some("thread.started") {
+                    if let Some(tid) = d.get("thread_id").and_then(J::as_str).filter(|s| !s.is_empty()) {
+                        sid = Some(tid.to_string());
+                    }
+                } else if d.get("type").and_then(J::as_str) == Some("item.completed") {
+                    if let Some(item) = d.get("item").and_then(J::as_object) {
+                        if item.get("type").and_then(J::as_str) == Some("agent_message") {
+                            if let Some(text) = item.get("text").and_then(J::as_str) {
+                                last_msg = Some(text.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let summary = last_msg.map(|s| tail(&s, 1500).to_string()).unwrap_or_else(|| tail(stdout, 1500).to_string());
+        return (sid, J::Null, summary);
+    }
+    (None, J::Null, tail(stdout, 1500).to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent(spec: &AgentSpec, prompt: &str, session_id: Option<&str>, env: &[(String, String)], cwd: &Path, log_path: &Path,
+                 abort_check: Option<&dyn Fn() -> bool>, timeout: Option<f64>) -> R<AgentResult> {
+    let resume = session_id.is_some_and(|s| !s.is_empty());
+    let sid = match session_id {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => pyfmt::uuid4(),
+    };
+    if let Some(p) = log_path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let pf = with_suffix(log_path, ".prompt.md");
+    let (cmd, stdin) = agent_command(spec, prompt, &sid, resume, &pf)?;
+    pyfmt::write_text(&pf, prompt)?;
+    let t = timeout.filter(|t| *t != 0.0).unwrap_or(spec.timeout);
+    let r = run_process(&cmd, stdin.as_deref(), env, cwd, t, log_path, abort_check)?;
+    let (got, cost, summary) = parse_result(spec, &r.stdout);
+    Ok(AgentResult {
+        rc: r.rc,
+        session_id: Some(got.filter(|s| !s.is_empty()).unwrap_or(sid)),
+        cost_usd: cost,
+        timed_out: r.timed_out,
+        log_path: log_path.to_path_buf(),
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("flowrun-ag-{}", pyfmt::rand_u64()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn py() -> String {
+        crate::engine::find_python()
+    }
+
+    fn env() -> Vec<(String, String)> {
+        std::env::vars().collect()
+    }
+
+    #[test]
+    fn claude_deny_rules_are_passed_as_disallowed_tools() {
+        let d = tmpdir();
+        std::fs::write(d.join("agents.toml"), "[default]\nprovider = \"claude\"\n[providers.claude]\nargs = [\"--disallowedTools\", \"WebFetch(domain:example.com)\", \"Bash(*curl*example.com*)\"]\n[agents.writer]\n").unwrap();
+        std::fs::write(d.join("writer.md"), "# writer\n").unwrap();
+        let specs = load_agents(&d, Some("claude"), None).unwrap();
+        let (cmd, stdin) = agent_command(&specs[0], "prompt", "sid", false, &d.join("p.md")).unwrap();
+        let i = cmd.iter().position(|x| x == "--disallowedTools").unwrap();
+        assert_eq!(&cmd[i + 1..i + 3], &["WebFetch(domain:example.com)", "Bash(*curl*example.com*)"]);
+        assert_eq!(stdin.as_deref(), Some("prompt"));
+        assert_eq!(&cmd[..10], &["claude", "-p", "--output-format", "json", "--dangerously-skip-permissions", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--session-id", "sid"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn provider_policy_and_codex_copilot_switching() {
+        assert!(check_provider_policy("claude", None).is_ok());
+        assert!(check_provider_policy("codex", None).is_ok());
+        assert!(check_provider_policy("copilot", None).is_ok());
+        assert!(check_provider_policy("command", None).is_ok());
+        assert!(matches!(check_provider_policy("unknown", None), Err(Error::Policy(m)) if m.contains("unknown provider")));
+
+        let d = tmpdir();
+        std::fs::write(d.join("agents.toml"), concat!(
+            "[default]\nprovider = \"claude\"\nmodel = \"claude-sonnet-4-5\"\n",
+            "[providers.codex]\nmodel = \"gpt-5.4\"\neffort = \"high\"\n",
+            "[providers.copilot]\nmodel = \"gemini-4-neon\"\neffort = \"medium\"\n",
+            "[agents.writer]\n"
+        )).unwrap();
+        std::fs::write(d.join("writer.md"), "# writer\n").unwrap();
+
+        // Switching from claude -> codex picks [providers.codex] model/effort, not claude's default model.
+        let codex_specs = load_agents(&d, Some("codex"), None).unwrap();
+        assert_eq!(codex_specs[0].provider, "codex");
+        assert_eq!(codex_specs[0].model, "gpt-5.4");
+        assert_eq!(codex_specs[0].effort, "high");
+        let (cmd, stdin) = agent_command(&codex_specs[0], "hello", "sid-1", false, &d.join("p.md")).unwrap();
+        assert_eq!(cmd, vec!["codex", "exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "-"]);
+        assert_eq!(stdin.as_deref(), Some("hello"));
+        let (rcmd, _) = agent_command(&codex_specs[0], "next", "tid-99", true, &d.join("p.md")).unwrap();
+        assert_eq!(rcmd, vec!["codex", "exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "tid-99", "-"]);
+        let jsonl = "{\"type\":\"thread.started\",\"thread_id\":\"tid-99\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"i0\",\"type\":\"agent_message\",\"text\":\"all done\"}}\n";
+        let (got_sid, _, summary) = parse_result(&codex_specs[0], jsonl);
+        assert_eq!(got_sid.as_deref(), Some("tid-99"));
+        assert_eq!(summary, "all done");
+
+        // Switching from claude -> copilot works directly without opt-in and picks [providers.copilot].
+        let copilot_specs = load_agents(&d, Some("copilot"), None).unwrap();
+        assert_eq!(copilot_specs[0].provider, "copilot");
+        assert_eq!(copilot_specs[0].model, "gemini-4-neon");
+        assert_eq!(copilot_specs[0].effort, "medium");
+        let (ccmd, cstdin) = agent_command(&copilot_specs[0], "hi", "sid-2", false, &d.join("p.md")).unwrap();
+        assert_eq!(ccmd[0], "copilot");
+        assert!(ccmd.contains(&"--model".to_string()) && ccmd.contains(&"gemini-4-neon".to_string()));
+        assert!(ccmd.contains(&"--reasoning-effort".to_string()) && ccmd.contains(&"medium".to_string()));
+        assert!(cstdin.is_none());
+
+        // max_parallel < 1 is rejected at load time (prevents semaphore deadlock)
+        std::fs::write(d.join("agents.toml"), "[default]\nmax_parallel = 0\n[agents.writer]\n").unwrap();
+        assert!(load_agents(&d, None, None).unwrap_err().to_string().contains("max_parallel must be at least 1"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn prompt_building() {
+        let s = AgentSpec::new("w", "command", "  # Role\n");
+        let p = build_prompt(&s, "T", " D ", "", 1, false, None);
+        assert!(p.starts_with("# Role\n\n## How this step works"));
+        assert!(p.ends_with("## Step: T\n\nD\n"));
+        let p = build_prompt(&s, "T", "D", "fix it", 2, true, None);
+        assert!(p.starts_with("Next step of the same flow"));
+        assert!(p.contains("## Step: T (attempt 2)"));
+        assert!(p.ends_with("Fix exactly this:\nfix it\n"));
+        let p = build_prompt(&s, "T", "D", "", 1, false, Some("CUSTOM PROTOCOL\n"));
+        assert_eq!(p, "# Role\n\nCUSTOM PROTOCOL\n\n\n## Step: T\n\nD\n");
+        let p = build_prompt(&s, "T", "D", "", 1, true, Some("CUSTOM PROTOCOL\n"));
+        assert!(!p.contains("CUSTOM"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_shim_resolves_only_to_the_cli_exe() {
+        let d = tmpdir();
+        std::fs::create_dir_all(d.join("node_modules/pkg/bin")).unwrap();
+        std::fs::write(d.join("node_modules/pkg/bin/mycli.exe"), b"MZ").unwrap();
+        std::fs::write(d.join("node.exe"), b"MZ").unwrap();
+        std::fs::write(d.join("mycli.cmd"), "@ECHO off\r\n\"%dp0%\\node_modules\\pkg\\bin\\mycli.exe\"   %*\r\n").unwrap();
+        std::fs::write(d.join("jscli.cmd"), "@ECHO off\r\n\"%dp0%\\node.exe\"  \"%dp0%\\node_modules\\pkg\\cli.js\" %*\r\n").unwrap();
+        let path = pyfmt::pstr(&d);
+        assert!(resolve_exe("mycli", Some(&path)).to_lowercase().ends_with("mycli.exe"));
+        assert!(resolve_exe("jscli", Some(&path)).to_lowercase().ends_with("jscli.cmd"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn stdin_prompt_is_delivered_and_never_blocks_the_timeout() {
+        let d = tmpdir();
+        let big = "é".repeat(50_000);
+        let r = run_process(&[py(), "-X".into(), "utf8".into(), "-I".into(), "-c".into(), "import sys; print(len(sys.stdin.read()))".into()],
+                            Some(&big), &env(), &d, 30.0, &d.join("logs/q.log"), None).unwrap();
+        assert_eq!((r.rc, r.stdout.trim(), r.timed_out), (0, "50000", false));
+        let t0 = Instant::now();
+        let r = run_process(&[py(), "-c".into(), "import time; time.sleep(60)".into()], Some(&"x".repeat(1_000_000)), &env(), &d, 2.0,
+                            &d.join("logs/p.log"), None).unwrap();
+        assert!(r.timed_out);
+        assert!(t0.elapsed().as_secs() < 30);
+        let log = std::fs::read_to_string(d.join("logs/p.log")).unwrap();
+        assert!(log.contains("--- stdout\n") && log.contains("(timeout)"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn process_finishing_after_its_deadline_is_timed_out() {
+        let d = tmpdir();
+        let r = run_process(&[py(), "-c".into(), "import time; time.sleep(0.09)".into()], None, &env(), &d, 0.05, &d.join("logs/late.log"), None).unwrap();
+        assert!(r.timed_out, "rc={}", r.rc);
+        let r = run_process(&[py(), "-c".into(), "pass".into()], None, &env(), &d, 60.0, &d.join("logs/ok.log"), None).unwrap();
+        assert_eq!((r.rc, r.timed_out), (0, false));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn abort_before_launch_never_starts_and_overlap_is_timeout() {
+        let d = tmpdir();
+        let marker = d.join("ran.txt");
+        let code = format!("open({}, 'w').write('x')", repr(&pyfmt::posix(pyfmt::pstr(&marker))));
+        let yes = || true;
+        let r = run_process(&[py(), "-c".into(), code], None, &env(), &d, 60.0, &d.join("logs/a.log"), Some(&yes)).unwrap();
+        assert_ne!(r.rc, 0);
+        assert!(!r.timed_out);
+        assert!(!marker.exists());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            true
+        };
+        let r = run_process(&[py(), "-c".into(), "import time; time.sleep(0.09)".into()], None, &env(), &d, 0.05,
+                            &d.join("logs/o.log"), Some(&probe)).unwrap();
+        assert!(r.timed_out);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A child that starts a heartbeat grandchild; the timeout (job kill) must take both down.
+    #[test]
+    fn timeout_and_finished_step_kill_child_and_grandchild() {
+        let d = tmpdir();
+        let gc = d.join("gc.py");
+        std::fs::write(&gc, "import sys, time\nhb = sys.argv[1]\nwhile True:\n    open(hb, 'w').write(repr(time.time()))\n    time.sleep(0.2)\n").unwrap();
+        let child = d.join("child.py");
+        std::fs::write(&child, "import subprocess, sys, time, os\ngc, hb, mode = sys.argv[1:4]\np = subprocess.Popen([sys.executable, '-I', gc, hb])\nif mode == 'sleep':\n    time.sleep(120)\nelse:\n    end = time.time() + 20\n    while not os.path.exists(hb) and time.time() < end:\n        time.sleep(0.05)\n").unwrap();
+        for (mode, timeout) in [("sleep", 4.0), ("exit", 60.0)] {
+            let hb = d.join(format!("hb-{mode}.txt"));
+            let r = run_process(&[py(), "-I".into(), pyfmt::pstr(&child), pyfmt::pstr(&gc), pyfmt::pstr(&hb), mode.into()], None, &env(), &d,
+                                timeout, &d.join(format!("logs/{mode}.log")), None).unwrap();
+            assert_eq!(r.timed_out, mode == "sleep");
+            std::thread::sleep(Duration::from_millis(600));
+            let a = std::fs::read_to_string(&hb).unwrap_or_default();
+            std::thread::sleep(Duration::from_millis(1500));
+            let b = std::fs::read_to_string(&hb).unwrap_or_default();
+            assert_eq!(a, b, "grandchild still alive after {mode}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_job_assignment_fails_closed_and_child_never_runs() {
+        let d = tmpdir();
+        let marker = d.join("ran.txt");
+        let code = format!("open({}, 'w').write('x')", repr(&pyfmt::posix(pyfmt::pstr(&marker))));
+        crate::sys::TEST_FAIL_ASSIGN.with(|c| c.set(true));
+        let r = run_process(&[py(), "-c".into(), code], None, &env(), &d, 30.0, &d.join("logs/c.log"), None);
+        crate::sys::TEST_FAIL_ASSIGN.with(|c| c.set(false));
+        assert!(matches!(r, Err(Error::Containment(_))));
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!marker.exists(), "the uncontained child must never run");
+        assert!(std::fs::read_to_string(d.join("logs/c.log")).unwrap().contains("not run: process containment failed"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

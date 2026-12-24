@@ -1,0 +1,28 @@
+flow = "batch-item"
+description = "Write one short note on {{topic}} (started by the batch for_each, one run per item)"
+
+[vars.slug]
+required = true
+pattern = "^[a-z0-9]+(-[a-z0-9]+)*$"
+
+[vars.topic]
+required = true
+
+[vars.out_dir]
+description = "Directory the note is written to (the parent run's notes dir)"
+required = true
+
+[[steps]]
+id = "write"
+title = "Write the note on {{topic}}"
+agent = "writer"
+timeout = "10m"
+prompt = """
+Write an 80-150 word note on: {{topic}}
+Save it as {{out_dir}}/{{slug}}.md (create the directory if needed). Start with a one-line title.
+"""
+
+[steps.check]
+command = ["checks/file_has_words.py", "{{out_dir}}/{{slug}}.md", "--min=20"]
+max_attempts = 2
+timeout = "30s"

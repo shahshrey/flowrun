@@ -1,0 +1,950 @@
+//! Load, validate and expand a flow TOML file.
+//!
+//! The loader is strict: every unknown key, unknown dependency, dependency cycle, unknown agent,
+//! unknown or missing var, missing prompt_file and leftover {{placeholder}} is an error at load
+//! time, before any run state exists or any agent runs.
+use crate::err::{Error, R};
+use crate::pyfmt::{float_repr, list_repr, repr};
+use crate::regex::Regex;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use toml::{Table, Value as T};
+
+const TOP_KEYS: &[&str] = &["flow", "description", "context_file", "vars", "steps"];
+const STEP_KEYS: &[&str] = &[
+    "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
+    "kind", "group", "on_fail", "cleanup",
+    "check", "retry", "run", "for_each", "substeps", "timeout",
+];
+const CHECK_KEYS: &[&str] = &["command", "max_attempts", "timeout"];
+const RETRY_KEYS: &[&str] = &["max_attempts", "on_fail", "backoff"];
+const FOR_EACH_KEYS: &[&str] = &[
+    "flow", "items", "items_key", "item_vars", "max_items",
+    "on_item_fail", "parallel", "count", "verify", "allow_empty",
+];
+const RUN_KEYS: &[&str] = &["command", "timeout", "retry_codes"];
+const VAR_KEYS: &[&str] = &["description", "required", "pattern", "default"];
+
+fn ferr<T>(m: String) -> R<T> {
+    Err(Error::Flow(m))
+}
+
+/// Stringify a TOML value.
+pub fn tstr(v: &T) -> String {
+    match v {
+        T::String(s) => s.clone(),
+        T::Integer(i) => i.to_string(),
+        T::Float(f) => float_repr(*f),
+        T::Boolean(b) => if *b { "True".into() } else { "False".into() },
+        T::Datetime(d) => d.to_string().replacen('T', " ", 1),
+        other => trepr(other),
+    }
+}
+
+/// Python-style repr of a TOML value.
+pub fn trepr(v: &T) -> String {
+    match v {
+        T::String(s) => repr(s),
+        T::Array(a) => format!("[{}]", a.iter().map(trepr).collect::<Vec<_>>().join(", ")),
+        T::Table(t) => format!("{{{}}}", t.iter().map(|(k, x)| format!("{}: {}", repr(k), trepr(x))).collect::<Vec<_>>().join(", ")),
+        other => tstr(other),
+    }
+}
+
+fn truthy(v: Option<&T>) -> bool {
+    match v {
+        None => false,
+        Some(T::String(s)) => !s.is_empty(),
+        Some(T::Integer(i)) => *i != 0,
+        Some(T::Float(f)) => *f != 0.0,
+        Some(T::Boolean(b)) => *b,
+        Some(T::Array(a)) => !a.is_empty(),
+        Some(T::Table(t)) => !t.is_empty(),
+        Some(T::Datetime(_)) => true,
+    }
+}
+
+fn py_int(v: &T) -> R<i64> {
+    match v {
+        T::Integer(i) => Ok(*i),
+        T::Float(f) => Ok(f.trunc() as i64),
+        T::Boolean(b) => Ok(*b as i64),
+        T::String(s) => s.trim().replace('_', "").parse::<i64>()
+            .map_err(|_| Error::Other(format!("invalid literal for int() with base 10: {}", repr(s)))),
+        other => Err(Error::Other(format!("int() argument must be a string or a number, not {}", trepr(other)))),
+    }
+}
+
+/// '90s', '2m', '1h', 45 -> seconds.
+pub fn parse_duration(v: Option<&T>, default: f64) -> R<f64> {
+    let text = match v {
+        None => return Ok(default),
+        Some(T::String(s)) if s.is_empty() => return Ok(default),
+        Some(T::Integer(i)) => return Ok(*i as f64),
+        Some(T::Float(f)) => return Ok(*f),
+        Some(other) => tstr(other),
+    };
+    let bad = || Error::Flow(format!("bad duration {} (use 30s, 2m or 1h)", v.map(trepr).unwrap_or_default()));
+    let t = text.trim_matches(|c: char| c.is_whitespace());
+    let (num, unit) = match t.char_indices().rev().find(|(_, c)| !c.is_whitespace()) {
+        Some((i, c)) if matches!(c, 's' | 'm' | 'h') => (t[..i].trim_end(), c),
+        _ => (t, ' '),
+    };
+    let ok = {
+        let mut parts = num.splitn(2, '.');
+        let a = parts.next().unwrap_or("");
+        let b = parts.next();
+        !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()) && b.is_none_or(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()))
+    };
+    if !ok {
+        return Err(bad());
+    }
+    let n: f64 = num.parse().map_err(|_| bad())?;
+    Ok(n * match unit {
+        'm' => 60.0,
+        'h' => 3600.0,
+        _ => 1.0,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub command: Vec<String>,
+    pub max_attempts: i64,
+    pub timeout: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Retry {
+    pub max_attempts: i64,
+    pub on_fail: String, // "fail" | "continue"
+    pub backoff: f64,    // base seconds for exponential backoff (0 = immediate)
+}
+
+#[derive(Debug, Clone)]
+pub struct ForEach {
+    pub flow: String,
+    pub items: String,
+    pub items_key: Option<String>,
+    pub item_vars: Vec<(String, String)>,
+    pub on_item_fail: String, // "continue" | "stop"
+    pub max_items: i64,
+    pub parallel: i64,
+    pub count: Option<i64>,
+    pub verify: Option<String>,
+    pub allow_empty: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunCmd {
+    pub command: Vec<String>,
+    pub timeout: f64,
+    pub retry_codes: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Agent,
+    Run,
+    Loop,
+    ForEach,
+    Group,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Agent => "agent",
+            Kind::Run => "run",
+            Kind::Loop => "loop",
+            Kind::ForEach => "for_each",
+            Kind::Group => "group",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub id: String,
+    pub title: String,
+    pub after: Vec<String>,
+    pub agent: Option<String>,
+    pub thread: Option<String>,
+    pub prompt: String,
+    pub is_group: bool,
+    pub group: Option<String>,
+    pub on_fail: Option<String>,
+    pub cleanup: bool,
+    pub cleanup_group: Option<String>,
+    pub check: Option<Check>,
+    pub retry: Option<Retry>,
+    pub for_each: Option<ForEach>,
+    pub run: Option<RunCmd>,
+    pub substeps: Vec<Step>,
+    pub timeout: Option<f64>,
+}
+
+impl Step {
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref().filter(|s| !s.is_empty())
+    }
+    pub fn thread(&self) -> Option<&str> {
+        self.thread.as_deref().filter(|s| !s.is_empty())
+    }
+    pub fn kind(&self) -> Kind {
+        if self.is_group {
+            Kind::Group
+        } else if !self.substeps.is_empty() {
+            Kind::Loop
+        } else if self.for_each.is_some() {
+            Kind::ForEach
+        } else if self.run.is_some() {
+            Kind::Run
+        } else {
+            Kind::Agent
+        }
+    }
+    pub fn is_cleanup(&self) -> bool {
+        self.cleanup
+    }
+    pub fn group_ref(&self) -> Option<&str> {
+        self.group.as_deref().or(self.cleanup_group.as_deref()).filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Flow {
+    pub name: String,
+    pub description: String,
+    #[allow(dead_code)]
+    pub vars: Vec<(String, String)>,
+    pub steps: Vec<Step>,
+    pub path: PathBuf,
+    pub prompt_files: Vec<(String, String)>,
+}
+
+fn keys(where_: &str, d: &Table, allowed: &[&str]) -> R<()> {
+    let bad: BTreeSet<&str> = d.keys().map(|k| k.as_str()).filter(|k| !allowed.contains(k)).collect();
+    if !bad.is_empty() {
+        let mut al: Vec<&str> = allowed.to_vec();
+        al.sort();
+        let bad: Vec<&str> = bad.into_iter().collect();
+        return ferr(format!("{where_}: unknown key(s) {}; allowed {}", list_repr(&bad), list_repr(&al)));
+    }
+    Ok(())
+}
+
+fn as_table<'a>(where_: &str, v: &'a T) -> R<&'a Table> {
+    v.as_table().ok_or_else(|| Error::Flow(format!("{where_}: must be a table, got {}", trepr(v))))
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Expand {{ name }} placeholders; unknown names are errors.
+pub fn sub(text: &str, values: &HashMap<String, String>, where_: &str) -> R<String> {
+    if !text.contains("{{") {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let b = text.as_bytes();
+    while i < text.len() {
+        if b[i] == b'{' && b.get(i + 1) == Some(&b'{') {
+            if let Some((name, end)) = match_placeholder(text, i) {
+                match values.get(name) {
+                    Some(v) => out.push_str(v),
+                    None => return ferr(format!("{where_}: unknown placeholder {{{{{name}}}}}")),
+                }
+                i = end;
+                continue;
+            }
+        }
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    Ok(out)
+}
+
+fn match_placeholder(text: &str, start: usize) -> Option<(&str, usize)> {
+    let mut it = text[start + 2..].char_indices().peekable();
+    let base = start + 2;
+    while let Some((_, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    let (ns, c) = it.next()?;
+    if !is_ident_start(c) {
+        return None;
+    }
+    let mut ne = ns + c.len_utf8();
+    while let Some(&(j, c)) = it.peek() {
+        if is_word(c) || c == '-' {
+            ne = j + c.len_utf8();
+            it.next();
+        } else {
+            break;
+        }
+    }
+    while let Some(&(_, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    let (j, c) = it.next()?;
+    if c != '}' {
+        return None;
+    }
+    let (_, c2) = it.next()?;
+    if c2 != '}' {
+        return None;
+    }
+    Some((&text[base + ns..base + ne], base + j + 2))
+}
+
+fn sub_all(v: &T, values: &HashMap<String, String>, where_: &str) -> R<T> {
+    Ok(match v {
+        T::String(s) => T::String(sub(s, values, where_)?),
+        T::Array(a) => T::Array(a.iter().map(|x| sub_all(x, values, where_)).collect::<R<_>>()?),
+        T::Table(t) => {
+            let mut o = Table::new();
+            for (k, x) in t {
+                o.insert(k.clone(), sub_all(x, values, where_)?);
+            }
+            T::Table(o)
+        }
+        other => other.clone(),
+    })
+}
+
+/// Flow vars + caller values + builtins -> final values. Unknown caller vars are errors.
+pub fn resolve_vars(raw: &Table, given: &[(String, String)], builtins: &[(String, String)], name: &str) -> R<Vec<(String, String)>> {
+    let mut spec: Vec<(String, Table)> = Vec::new();
+    if let Some(v) = raw.get("vars") {
+        if truthy(Some(v)) {
+            for (k, x) in as_table(&format!("{name}: vars"), v)? {
+                if let T::Table(t) = x {
+                    keys(&format!("{name}: vars.{k}"), t, VAR_KEYS)?;
+                    spec.push((k.clone(), t.clone()));
+                } else {
+                    let mut t = Table::new();
+                    t.insert("default".into(), x.clone());
+                    spec.push((k.clone(), t));
+                }
+            }
+        }
+    }
+    let spec_names: BTreeSet<&str> = spec.iter().map(|(k, _)| k.as_str()).collect();
+    let unknown: BTreeSet<&str> = given.iter().map(|(k, _)| k.as_str()).filter(|k| !spec_names.contains(k)).collect();
+    if !unknown.is_empty() {
+        return ferr(format!("{name}: unknown var(s) {}; flow declares {}",
+                            list_repr(&unknown.into_iter().collect::<Vec<_>>()), list_repr(&spec_names.iter().collect::<Vec<_>>())));
+    }
+    let clash: BTreeSet<&str> = builtins.iter().map(|(k, _)| k.as_str()).filter(|k| spec_names.contains(k)).collect();
+    if !clash.is_empty() {
+        return ferr(format!("{name}: var(s) {} clash with builtin vars", list_repr(&clash.into_iter().collect::<Vec<_>>())));
+    }
+    let mut out: Vec<(String, String)> = builtins.to_vec();
+    for (k, s) in &spec {
+        let val = if let Some((_, g)) = given.iter().rev().find(|(gk, _)| gk == k) {
+            g.clone()
+        } else if let Some(d) = s.get("default") {
+            tstr(d)
+        } else if truthy(s.get("required")) {
+            let desc = s.get("description").map(tstr).unwrap_or_default();
+            return ferr(format!("{name}: required var {} not given ({desc})", repr(k)));
+        } else {
+            String::new()
+        };
+        if let Some(p) = s.get("pattern") {
+            if truthy(Some(p)) {
+                let pat = tstr(p);
+                let re = Regex::new(&pat).map_err(|e| Error::Flow(format!("{name}: var {k}: bad pattern {pat}: {e}")))?;
+                if !re.fullmatch(&val) {
+                    return ferr(format!("{name}: var {k}={} does not match {pat}", repr(&val)));
+                }
+            }
+        }
+        out.push((k.clone(), val));
+    }
+    Ok(out)
+}
+
+fn step_id_ok(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn str_list_strict(v: Option<&T>, field: &str, w: &str) -> R<Vec<String>> {
+    match v {
+        None => Ok(vec![]),
+        Some(T::Array(a)) if a.iter().all(|x| x.is_str()) => Ok(a.iter().map(tstr).collect()),
+        Some(other) => ferr(format!("{w}: {field} must be a list of strings, got {}", trepr(other))),
+    }
+}
+
+fn opt_str(d: &Table, k: &str, w: &str) -> R<Option<String>> {
+    match d.get(k) {
+        None => Ok(None),
+        Some(T::String(s)) => Ok(if s.is_empty() { None } else { Some(s.clone()) }),
+        Some(v) => ferr(format!("{w}: {k} must be a string, got {}", trepr(v))),
+    }
+}
+
+fn load_prompt_file(rel: &str, values: &HashMap<String, String>, flow_dir: &Path, where_: &str,
+                    frozen: Option<&HashMap<String, String>>,
+                    collected: &mut Vec<(String, String)>) -> R<String> {
+    let raw_text = if let Some(m) = frozen {
+        m.get(rel).cloned().ok_or_else(|| {
+            Error::Flow(format!("{where_}: prompt_file {} missing from run snapshot prompts.json", repr(rel)))
+        })?
+    } else {
+        let p = PathBuf::from(rel);
+        let full = if p.is_absolute() {
+            p
+        } else if let Some(home) = values.get("home").filter(|h| !h.is_empty()) {
+            PathBuf::from(home).join(&p)
+        } else {
+            flow_dir.join(&p)
+        };
+        let bytes = std::fs::read(&full)
+            .map_err(|e| Error::Flow(format!("{where_}: prompt_file {}: {e}", full.display())))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| Error::Flow(format!("{where_}: prompt_file {}: not UTF-8: {e}", full.display())))?;
+        crate::pyfmt::universal_newlines(text)
+    };
+    if !collected.iter().any(|(k, _)| k == rel) {
+        collected.push((rel.to_string(), raw_text.clone()));
+    }
+    sub(&raw_text, values, &format!("{where_} prompt_file"))
+}
+
+fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &Path,
+        frozen: Option<&HashMap<String, String>>, collected: &mut Vec<(String, String)>) -> R<Step> {
+    let raw = as_table(where_, raw_in)?;
+    keys(where_, raw, STEP_KEYS)?;
+    let sid = match raw.get("id") {
+        Some(v) if step_id_ok(&tstr(v)) => tstr(v),
+        other => return ferr(format!("{where_}: step id missing or not lowercase-hyphen: {}", other.map(trepr).unwrap_or("None".into()))),
+    };
+    let w = format!("{where_} ({sid})");
+    let raw_substeps: Vec<T> = match raw.get("substeps") {
+        Some(T::Array(a)) => a.clone(),
+        Some(v) if truthy(Some(v)) => vec![v.clone()],
+        _ => vec![],
+    };
+    let mut without = raw.clone();
+    without.remove("substeps");
+    let d = match sub_all(&T::Table(without), values, &w)? {
+        T::Table(t) => t,
+        _ => unreachable!(),
+    };
+
+    let kind_str = opt_str(&d, "kind", &w)?;
+    if let Some(ref ks) = kind_str {
+        if ks != "group" {
+            return ferr(format!("{w}: kind must be \"group\", got {}", repr(ks)));
+        }
+    }
+    let is_group = kind_str.as_deref() == Some("group");
+    let agent = opt_str(&d, "agent", &w)?;
+    let thread = opt_str(&d, "thread", &w)?;
+    let group = opt_str(&d, "group", &w)?;
+    let (cleanup, cleanup_group) = match d.get("cleanup") {
+        None => (false, None),
+        Some(T::Boolean(b)) => (*b, None),
+        Some(T::String(s)) if !s.is_empty() => (true, Some(s.clone())),
+        Some(T::String(_)) => (false, None),
+        Some(v) => return ferr(format!("{w}: cleanup must be true, false, or a group id, got {}", trepr(v))),
+    };
+    let on_fail = opt_str(&d, "on_fail", &w)?;
+    if let Some(ref of) = on_fail {
+        if of != "stop_group" {
+            return ferr(format!("{w}: on_fail must be \"stop_group\", got {}", repr(of)));
+        }
+        if group.is_none() {
+            return ferr(format!("{w}: on_fail = \"stop_group\" requires group = \"<group id>\""));
+        }
+    }
+    if is_group && (group.is_some() || cleanup) {
+        return ferr(format!("{w}: a group step cannot also set group or cleanup"));
+    }
+    if group.is_some() && cleanup {
+        return ferr(format!("{w}: a step cannot set both group and cleanup"));
+    }
+
+    let prompt_inline = d.get("prompt").map(tstr);
+    let prompt_file = opt_str(&d, "prompt_file", &w)?;
+    if prompt_inline.is_some() && prompt_file.is_some() {
+        return ferr(format!("{w}: set either prompt or prompt_file, not both"));
+    }
+    let has_prompt = prompt_inline.is_some() || prompt_file.is_some();
+    let prompt = if let Some(pf) = prompt_file {
+        load_prompt_file(&pf, values, flow_dir, &w, frozen, collected)?
+    } else {
+        prompt_inline.unwrap_or_default()
+    };
+
+    let mut after = str_list_strict(d.get("after"), "after", &w)?;
+    if let Some(ref cg) = cleanup_group {
+        if !after.contains(cg) {
+            after.push(cg.clone());
+        }
+    }
+
+    let mut st = Step {
+        id: sid.clone(),
+        title: d.get("title").map(tstr).unwrap_or_else(|| sid.clone()),
+        after,
+        agent,
+        thread,
+        prompt,
+        is_group,
+        group,
+        on_fail,
+        cleanup,
+        cleanup_group,
+        check: None,
+        retry: None,
+        for_each: None,
+        run: None,
+        substeps: vec![],
+        timeout: None,
+    };
+    if d.contains_key("timeout") {
+        st.timeout = Some(parse_duration(d.get("timeout"), 0.0)?);
+    }
+    if let Some(cv) = d.get("check") {
+        let c = as_table(&format!("{w} check"), cv)?;
+        keys(&format!("{w} check"), c, CHECK_KEYS)?;
+        let cmd = match c.get("command") {
+            Some(T::Array(a)) if !a.is_empty() && a.iter().all(|x| x.is_str()) => a.iter().map(tstr).collect(),
+            _ => return ferr(format!("{w}: check.command must be a non-empty list of strings")),
+        };
+        st.check = Some(Check {
+            command: cmd,
+            max_attempts: c.get("max_attempts").map(py_int).transpose()?.unwrap_or(1),
+            timeout: parse_duration(c.get("timeout"), 120.0)?,
+        });
+    }
+    if let Some(rv) = d.get("retry") {
+        let r = as_table(&format!("{w} retry"), rv)?;
+        keys(&format!("{w} retry"), r, RETRY_KEYS)?;
+        let of = r.get("on_fail").map(tstr).unwrap_or_else(|| "fail".into());
+        if r.get("on_fail").is_some_and(|v| !v.is_str()) || (of != "fail" && of != "continue") {
+            return ferr(format!("{w}: retry.on_fail must be fail or continue"));
+        }
+        st.retry = Some(Retry {
+            max_attempts: r.get("max_attempts").map(py_int).transpose()?.unwrap_or(1),
+            on_fail: of,
+            backoff: parse_duration(r.get("backoff"), 0.0)?,
+        });
+    }
+    if let Some(dv) = d.get("for_each") {
+        let fe = as_table(&format!("{w} for_each"), dv)?;
+        keys(&format!("{w} for_each"), fe, FOR_EACH_KEYS)?;
+        let oif = fe.get("on_item_fail").map(tstr).unwrap_or_else(|| "continue".into());
+        if fe.get("on_item_fail").is_some_and(|v| !v.is_str()) || (oif != "continue" && oif != "stop") {
+            return ferr(format!("{w}: for_each.on_item_fail must be continue or stop"));
+        }
+        if !truthy(fe.get("flow")) {
+            return ferr(format!("{w}: for_each needs flow = \"<item flow name>\""));
+        }
+        if !fe.contains_key("items") {
+            return ferr(format!("{w}: for_each needs items = \"<path to JSON with the item list>\""));
+        }
+        let max_items = fe.get("max_items").map(py_int).transpose()?.unwrap_or(10);
+        let mut count = None;
+        if let Some(cv) = fe.get("count") {
+            let n: i64 = match tstr(cv).trim().parse() {
+                Ok(n) => n,
+                Err(_) => return ferr(format!("{w}: for_each.count must be an integer, got {}", trepr(cv))),
+            };
+            if n < 1 {
+                return ferr(format!("{w}: for_each.count must be at least 1, got {n}"));
+            }
+            if n > max_items {
+                return ferr(format!("{w}: for_each.count = {n} exceeds max_items = {max_items}; the batch would be refused (ask for at most {max_items})"));
+            }
+            count = Some(n);
+        }
+        let allow_empty = match fe.get("allow_empty") {
+            None => false,
+            Some(T::Boolean(b)) => *b,
+            Some(v) => return ferr(format!("{w}: for_each.allow_empty must be true or false, got {}", trepr(v))),
+        };
+        if allow_empty && count.is_some() {
+            return ferr(format!("{w}: for_each.allow_empty cannot be combined with for_each.count"));
+        }
+        let item_vars = match fe.get("item_vars") {
+            Some(v) if truthy(Some(v)) => as_table(&format!("{w} for_each.item_vars"), v)?.iter().map(|(k, v)| (k.clone(), tstr(v))).collect(),
+            _ => vec![],
+        };
+        st.for_each = Some(ForEach {
+            flow: tstr(fe.get("flow").unwrap()),
+            items: tstr(fe.get("items").unwrap()),
+            items_key: fe.get("items_key").map(tstr),
+            item_vars,
+            on_item_fail: oif,
+            max_items,
+            parallel: fe.get("parallel").map(py_int).transpose()?.unwrap_or(2).max(1),
+            count,
+            verify: fe.get("verify").map(|v| tstr(v).trim().to_string()).filter(|s| !s.is_empty()),
+            allow_empty,
+        });
+    }
+    if let Some(ev) = d.get("run") {
+        let rc = as_table(&format!("{w} run"), ev)?;
+        keys(&format!("{w} run"), rc, RUN_KEYS)?;
+        let cmd = match rc.get("command") {
+            Some(T::Array(a)) if !a.is_empty() && a.iter().all(|x| x.is_str()) => a.iter().map(tstr).collect(),
+            _ => return ferr(format!("{w}: run.command must be a non-empty list of strings")),
+        };
+        let codes = match rc.get("retry_codes") {
+            None => vec![75],
+            Some(T::Array(a)) => a.iter().map(py_int).collect::<R<_>>()?,
+            Some(other) => return Err(Error::Other(format!("{w}: retry_codes is not a list: {}", trepr(other)))),
+        };
+        st.run = Some(RunCmd {
+            command: cmd,
+            timeout: parse_duration(rc.get("timeout"), 900.0)?,
+            retry_codes: codes,
+        });
+    }
+    for (i, ch) in raw_substeps.iter().enumerate() {
+        st.substeps.push(step(ch, &format!("{w} substep {}", i + 1), values, flow_dir, frozen, collected)?);
+    }
+    let mut kinds: Vec<&str> = vec![];
+    for k in ["for_each", "run"] {
+        if truthy(d.get(k)) {
+            kinds.push(k);
+        }
+    }
+    if !raw_substeps.is_empty() {
+        kinds.push("substeps");
+    }
+    if st.is_group && !kinds.is_empty() {
+        return ferr(format!("{w}: a group step (kind = \"group\") cannot have {}", list_repr(&kinds)));
+    }
+    if !st.substeps.is_empty() && has_for_each(&st.substeps) {
+        return ferr(format!("{w}: for_each inside a check loop is not supported (its items would not re-run per pass)"));
+    }
+    if kinds.len() > 1 {
+        return ferr(format!("{w}: a step has at most one of for_each, run, substeps (has {})", list_repr(&kinds)));
+    }
+    let k = st.kind();
+    if k == Kind::Agent && st.agent().is_none() && !st.is_cleanup() {
+        return ferr(format!("{w}: agent step needs agent = \"<name>\" (or [steps.run])"));
+    }
+    if k == Kind::Agent && st.is_cleanup() && st.agent().is_none() {
+        return ferr(format!("{w}: cleanup step needs agent or [steps.run]"));
+    }
+    if k != Kind::Agent && st.agent().is_some() {
+        return ferr(format!("{w}: {} step must not set agent", k.name()));
+    }
+    if k != Kind::Agent && (has_prompt || st.thread().is_some()) {
+        return ferr(format!("{w}: {} step must not set prompt, prompt_file, or thread", k.name()));
+    }
+    if matches!(k, Kind::Group | Kind::ForEach) && (st.check.is_some() || st.retry.is_some()) {
+        return ferr(format!("{w}: a {} step cannot have a check or retry (the engine would not run it)", k.name()));
+    }
+    if k == Kind::Loop && st.check.is_none() {
+        return ferr(format!("{w}: a step with substeps needs a [steps.check] (the loop gate)"));
+    }
+    if st.check.is_some() && st.retry.is_some() {
+        return ferr(format!("{w}: check cannot combine with retry"));
+    }
+    Ok(st)
+}
+
+fn has_for_each(steps: &[Step]) -> bool {
+    steps.iter().any(|s| s.for_each.is_some() || has_for_each(&s.substeps))
+}
+
+fn graph_checks(steps: &[Step], where_: &str, agents: Option<&HashSet<String>>) -> R<()> {
+    let mut seen = HashSet::new();
+    let dup: BTreeSet<&str> = steps.iter().filter(|s| !seen.insert(s.id.as_str())).map(|s| s.id.as_str()).collect();
+    if !dup.is_empty() {
+        return ferr(format!("{where_}: duplicate step ids {}", list_repr(&dup.into_iter().collect::<Vec<_>>())));
+    }
+    let known: HashSet<&str> = steps.iter().map(|s| s.id.as_str()).collect();
+    for s in steps {
+        for n in &s.after {
+            if !known.contains(n.as_str()) {
+                return ferr(format!("{where_}: step {} depends on unknown step {}", s.id, repr(n)));
+            }
+        }
+        if let (Some(ag), Some(a)) = (agents, s.agent()) {
+            if !ag.contains(a) {
+                return ferr(format!("{where_}: step {} uses unknown agent {}", s.id, repr(a)));
+            }
+        }
+        if !s.substeps.is_empty() {
+            graph_checks(&s.substeps, &format!("{where_}/{}", s.id), agents)?;
+        }
+    }
+    topo(steps, where_)?;
+    let groups: HashSet<&str> = steps.iter().filter(|s| s.kind() == Kind::Group).map(|s| s.id.as_str()).collect();
+    for s in steps {
+        if let Some(r) = s.group_ref() {
+            if !groups.contains(r) {
+                return ferr(format!("{where_}: step {} refers to unknown group {}", s.id, repr(r)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stable topological order (file order where `after` allows); cycles are errors.
+pub fn topo<'a>(steps: &'a [Step], where_: &str) -> R<Vec<&'a Step>> {
+    let by_id: HashMap<&str, &Step> = steps.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut seen: HashMap<&str, u8> = HashMap::new();
+    let mut out = vec![];
+    fn visit<'a>(s: &'a Step, path: &mut Vec<&'a str>, by_id: &HashMap<&str, &'a Step>, seen: &mut HashMap<&'a str, u8>,
+                 out: &mut Vec<&'a Step>, where_: &str) -> R<()> {
+        match seen.get(s.id.as_str()) {
+            Some(2) => return Ok(()),
+            Some(1) => {
+                let mut p = path.clone();
+                p.push(&s.id);
+                return ferr(format!("{where_}: dependency cycle {}", p.join(" -> ")));
+            }
+            _ => {}
+        }
+        seen.insert(&s.id, 1);
+        path.push(&s.id);
+        for n in &s.after {
+            if let Some(x) = by_id.get(n.as_str()) {
+                visit(x, path, by_id, seen, out, where_)?;
+            }
+        }
+        path.pop();
+        seen.insert(&s.id, 2);
+        out.push(s);
+        Ok(())
+    }
+    for s in steps {
+        visit(s, &mut vec![], &by_id, &mut seen, &mut out, where_)?;
+    }
+    Ok(out)
+}
+
+pub fn load(path: &Path, given: &[(String, String)], builtins: &[(String, String)], agents: Option<&HashSet<String>>) -> R<Flow> {
+    load_with_prompts(path, given, builtins, agents, None)
+}
+
+pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(String, String)],
+                         agents: Option<&HashSet<String>>, frozen_prompts: Option<&HashMap<String, String>>) -> R<Flow> {
+    let bytes = std::fs::read(path).map_err(|e| Error::Other(format!("{e}: {}", repr(&path.to_string_lossy()))))?;
+    let text = String::from_utf8(bytes).map_err(|e| Error::Other(format!("'utf-8' codec can't decode {}: {e}", path.display())))?;
+    let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let raw: Table = toml::from_str(&text).map_err(|e| Error::Flow(format!("{fname}: TOML error: {}", e.to_string().trim_end())))?;
+    let name = match raw.get("flow") {
+        Some(v) if truthy(Some(v)) => tstr(v),
+        _ => crate::pyfmt::stem_of(&fname).to_string(),
+    };
+    keys(&name, &raw, TOP_KEYS)?;
+    let vals = resolve_vars(&raw, given, builtins, &name)?;
+    let values: HashMap<String, String> = vals.iter().cloned().collect();
+    let flow_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut steps = vec![];
+    let mut prompt_files = vec![];
+    let flow_context = match raw.get("context_file") {
+        None => None,
+        Some(T::String(s)) if !s.is_empty() => {
+            let expanded_path = sub(s, &values, &format!("{name} context_file"))?;
+            Some(load_prompt_file(&expanded_path, &values, flow_dir, &format!("{name} context_file"), frozen_prompts, &mut prompt_files)?)
+        }
+        Some(T::String(_)) => None,
+        Some(v) => return ferr(format!("{name}: context_file must be a string, got {}", trepr(v))),
+    };
+    if let Some(sv) = raw.get("steps") {
+        if truthy(Some(sv)) {
+            let arr = match sv {
+                T::Array(a) => a.clone(),
+                other => vec![other.clone()],
+            };
+            for (i, s) in arr.iter().enumerate() {
+                steps.push(step(s, &format!("{name} step {}", i + 1), &values, flow_dir, frozen_prompts, &mut prompt_files)?);
+            }
+        }
+    }
+    if steps.is_empty() {
+        return ferr(format!("{name}: no steps"));
+    }
+    if let Some(ref ctx) = flow_context {
+        fn prepend_context(steps: &mut [Step], ctx: &str) {
+            for s in steps {
+                if s.kind() == Kind::Agent {
+                    if s.prompt.is_empty() {
+                        s.prompt = ctx.to_string();
+                    } else {
+                        s.prompt = format!("{ctx}\n\n{}", s.prompt);
+                    }
+                }
+                if !s.substeps.is_empty() {
+                    prepend_context(&mut s.substeps, ctx);
+                }
+            }
+        }
+        prepend_context(&mut steps, ctx);
+    }
+    graph_checks(&steps, &name, agents)?;
+    let description = sub(&raw.get("description").map(tstr).unwrap_or_default(), &values, &name)?;
+    Ok(Flow { name, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(text: &str) -> (PathBuf, PathBuf) {
+        let d = std::env::temp_dir().join(format!("flowrun-fl-{}", crate::pyfmt::rand_u64()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("f.toml");
+        std::fs::write(&p, text).unwrap();
+        (d, p)
+    }
+
+    fn b() -> Vec<(String, String)> {
+        vec![("home".into(), "C:/h".into()), ("run_dir".into(), "C:/m".into()), ("py".into(), "C:/py".into()), ("run_id".into(), "r".into())]
+    }
+
+    fn try_load(text: &str, given: &[(&str, &str)]) -> R<Flow> {
+        let (d, p) = tmp(text);
+        let g: Vec<(String, String)> = given.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let agents: HashSet<String> = ["worker".to_string(), "checker".to_string()].into();
+        let r = load(&p, &g, &b(), Some(&agents));
+        let _ = std::fs::remove_dir_all(d);
+        r
+    }
+
+    fn err_of(text: &str, given: &[(&str, &str)]) -> String {
+        match try_load(text, given) {
+            Err(Error::Flow(m)) => m,
+            other => panic!("expected a flow error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_dep_cycle_agent_and_var() {
+        let base = r#"
+flow = "f"
+[vars.slot]
+required = true
+pattern = "^\\d{4}$"
+[[steps]]
+id = "a"
+title = "A {{slot}}"
+after = AFTER
+agent = "AGENT"
+[[steps]]
+id = "b"
+title = "B"
+after = ["a"]
+agent = "worker"
+"#;
+        let cases: &[(&str, &str, &[(&str, &str)], &str)] = &[
+            ("[\"zz\"]", "worker", &[("slot", "2026")], "depends on unknown step 'zz'"),
+            ("[\"b\"]", "worker", &[("slot", "2026")], "dependency cycle a -> b -> a"),
+            ("[]", "nobody", &[("slot", "2026")], "uses unknown agent 'nobody'"),
+            ("[]", "worker", &[], "required var 'slot' not given ()"),
+            ("[]", "worker", &[("slot", "26")], "var slot='26' does not match ^\\d{4}$"),
+            ("[]", "worker", &[("slot", "2026"), ("extra", "1")], "unknown var(s) ['extra']; flow declares ['slot']"),
+        ];
+        for (after, agent, vars, msg) in cases {
+            let m = err_of(&base.replace("AFTER", after).replace("AGENT", agent), vars);
+            assert!(m.contains(msg), "{m} !~ {msg}");
+        }
+        assert!(try_load(&base.replace("AFTER", "[]").replace("AGENT", "worker"), &[("slot", "2026")]).is_ok());
+    }
+
+    #[test]
+    fn unknown_key_placeholder_and_prompt_file() {
+        let m = err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nneeds = [\"b\"]\nagent = \"worker\"\n", &[]);
+        assert!(m.contains("unknown key(s) ['needs']"), "{m}");
+        let m = err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nprompt = \"uses {{nope}}\"\nagent = \"worker\"\n", &[]);
+        assert_eq!(m, "f step 1 (a): unknown placeholder {{nope}}");
+        let f = try_load("flow = \"f\"\n[vars]\nwho = \"x\"\n[[steps]]\nid = \"a\"\nprompt = \"home={{home}} dir={{ run_dir }} who={{who}} {{{who}}}\"\nagent = \"worker\"\n", &[("who", "y")]).unwrap();
+        assert_eq!(f.steps[0].prompt, "home=C:/h dir=C:/m who=y {y}");
+
+        let (d, p) = tmp("flow = \"f\"\n[vars]\nwho = \"Ada\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nprompt_file = \"prompts/a.md\"\n");
+        std::fs::create_dir_all(d.join("prompts")).unwrap();
+        std::fs::write(d.join("prompts/a.md"), "Hello {{who}} in {{run_dir}}\r\n").unwrap();
+        let builtins = vec![("home".into(), crate::pyfmt::pstr(&d)), ("run_dir".into(), "C:/m".into()), ("py".into(), "C:/py".into()), ("run_id".into(), "r".into())];
+        let agents: HashSet<String> = ["worker".to_string()].into();
+        let f = load(&p, &[], &builtins, Some(&agents)).unwrap();
+        assert_eq!(f.steps[0].prompt, "Hello Ada in C:/m\n");
+        // context_file prepends to every agent step (and substeps) and is recorded in prompt_files
+        std::fs::write(d.join("prompts/ctx.md"), "Shared context for {{who}}.").unwrap();
+        let p2 = d.join("f2.toml");
+        std::fs::write(&p2, "flow = \"f2\"\ncontext_file = \"prompts/ctx.md\"\n[vars]\nwho = \"Ada\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nprompt = \"Do task.\"\n").unwrap();
+        let f2 = load(&p2, &[], &builtins, Some(&agents)).unwrap();
+        assert_eq!(f2.steps[0].prompt, "Shared context for Ada.\n\nDo task.");
+        assert!(f2.prompt_files.iter().any(|(k, _)| k == "prompts/ctx.md"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn structural_rejections() {
+        let chk = "[steps.check]\ncommand = [\"c.py\"]\nmax_attempts = 1\n";
+        let grp = "flow = \"f\"\n[[steps]]\nid = \"ship\"\nafter = [\"m\"]\nkind = \"group\"\nEXTRA\n[[steps]]\nid = \"m\"\nagent = \"worker\"\ngroup = \"ship\"\n";
+        assert!(err_of(&grp.replace("EXTRA", chk), &[]).contains("cannot have a check or retry"));
+        assert!(err_of(&grp.replace("EXTRA", "[steps.retry]\nmax_attempts = 2"), &[]).contains("cannot have a check or retry"));
+        assert!(err_of(&grp.replace("EXTRA", "[steps.run]\ncommand = [\"x\"]"), &[]).contains("a group step (kind = \"group\") cannot have ['run']"));
+        let fe_loop = "flow = \"f\"\n[[steps]]\nid = \"loop\"\n[steps.check]\ncommand = [\"c.py\"]\n[[steps.substeps]]\nid = \"d\"\n[steps.substeps.for_each]\nflow = \"x\"\nitems = \"x.json\"\n";
+        assert!(err_of(fe_loop, &[]).contains("for_each inside a check loop"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nitems = \"x\"\n", &[]).contains("for_each needs flow"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"Bad_Id\"\n", &[]).contains("step id missing or not lowercase-hyphen: 'Bad_Id'"));
+        assert!(err_of("flow = \"x\"\n", &[]).contains("x: no steps"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\n", &[]).contains("agent step needs agent"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nafter = \"b\"\n", &[]).contains("after must be a list of strings"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nprompt = \"x\"\nprompt_file = \"y\"\n", &[]).contains("not both"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[steps.run]\ncommand = [\"x\"]\n", &[]).contains("run step must not set agent"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nprompt = \"hi\"\n[steps.run]\ncommand = [\"x\"]\n", &[]).contains("run step must not set prompt"));
+        let cl = try_load("flow = \"f\"\n[[steps]]\nid = \"m\"\nagent = \"worker\"\ngroup = \"g\"\n[[steps]]\nid = \"g\"\nafter = [\"m\"]\nkind = \"group\"\n[[steps]]\nid = \"clean\"\nagent = \"worker\"\ncleanup = \"g\"\n", &[]).unwrap();
+        assert_eq!(cl.steps[2].after, vec!["g"]);
+        let cnt = "flow = \"f\"\n[vars]\ncount = \"4\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nflow = \"i\"\nitems = \"x\"\nmax_items = 3\ncount = \"{{count}}\"\n";
+        assert!(err_of(cnt, &[]).contains("for_each.count = 4 exceeds max_items = 3"));
+        let ae = "flow = \"f\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nflow = \"i\"\nitems = \"x\"\nEXTRA\n";
+        assert!(err_of(&ae.replace("EXTRA", "allow_empty = \"yes\""), &[]).contains("for_each.allow_empty must be true or false, got 'yes'"));
+        assert!(err_of(&ae.replace("EXTRA", "allow_empty = true\ncount = \"2\""), &[]).contains("for_each.allow_empty cannot be combined with for_each.count"));
+        assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\ntimeout = \"5x\"\nagent = \"worker\"\n", &[]).contains("bad duration '5x'"));
+    }
+
+    #[test]
+    fn example_flows_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("flows");
+        let agents: HashSet<String> = ["writer".to_string(), "reviewer".to_string()].into();
+        for n in ["batch", "batch-item", "hello", "review-loop"] {
+            let given: Vec<(String, String)> = match n {
+                "batch-item" => vec![("slug".into(), "a-note".into()), ("topic".into(), "C:/x".into()), ("out_dir".into(), "C:/x".into())],
+                "review-loop" => vec![("topic".into(), "C:/x".into())],
+                _ => vec![],
+            };
+            let f = load(&root.join(format!("{n}.toml")), &given, &b(), Some(&agents)).unwrap();
+            assert!(!f.steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration(Some(&T::String("2m".into())), 0.0).unwrap(), 120.0);
+        assert_eq!(parse_duration(Some(&T::String(" 1.5 h ".into())), 0.0).unwrap(), 5400.0);
+        assert_eq!(parse_duration(Some(&T::Integer(45)), 0.0).unwrap(), 45.0);
+        assert_eq!(parse_duration(None, 7.0).unwrap(), 7.0);
+        assert!(parse_duration(Some(&T::String("1.s".into())), 0.0).is_err());
+    }
+}

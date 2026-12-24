@@ -1,0 +1,1567 @@
+//! The flowrun scheduler: step dependencies, agent / run steps, check loops, retry, groups,
+//! for_each batches, abort and resume.
+//!
+//! Concurrency: sibling steps run on scoped std threads; the scheduler blocks on a channel until a
+//! worker finishes (no polling). for_each items run on `parallel` scoped threads pulling a shared
+//! queue in item order. All threads share one State (one SQLite connection, cached statements).
+use crate::agents::{self as ag, pystrip, AgentSpec};
+use crate::err::{Error, R};
+use crate::flow::{self as fl, Flow, Kind, Step};
+use crate::lock::FileLock;
+use crate::pyfmt::{self, dict_repr, dumps_indent1, head, list_repr, posix, pstr, repr, tail, unique};
+use crate::sha256;
+use crate::state::{is_done, is_ok, State, F};
+use serde_json::{json, Map, Value as J};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// Env vars that point at ONE run's files (or one attempt): cleared from the inherited environment.
+/// $FLOWRUN: this running flowrun executable (forward slashes); agents record outcomes with
+/// `"$FLOWRUN" done pass|retry|fail ...`.
+pub fn flowrun_exe() -> String {
+    std::env::current_exe().map(|p| posix(pstr(&p))).unwrap_or_else(|_| "flowrun".into())
+}
+
+pub const RUN_SCOPED_ENV: [&str; 2] = ["FLOW_OUTCOME", "FLOW_ITERATION"];
+pub const OUTCOME_PY: &str = include_str!("../outcome.py");
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub home: PathBuf,
+    pub flows_dir: PathBuf,
+    pub agents_dir: PathBuf,
+    pub runs_root: PathBuf,
+    pub provider_override: Option<String>,
+    pub command_override: Option<Vec<String>>,
+    pub check_timeout_scale: f64,
+    pub extra_env: Vec<(String, String)>,
+    pub log: bool,
+    /// flowrun.toml python (FLOW_PYTHON wins; resolved by the CLI). None: find_python().
+    pub python: Option<String>,
+    /// flowrun.toml: protocol text, clear_env, [vars], [env].
+    pub home_cfg: crate::homecfg::HomeCfg,
+}
+
+impl Config {
+    pub fn new(home: PathBuf) -> Config {
+        Config {
+            flows_dir: home.join("flows"),
+            agents_dir: home.join("agents"),
+            runs_root: home.join("flow-runs"),
+            home,
+            provider_override: None,
+            command_override: None,
+            check_timeout_scale: 1.0,
+            extra_env: vec![],
+            log: true,
+            python: None,
+            home_cfg: Default::default(),
+        }
+    }
+}
+
+/// The Python interpreter handed to steps as $PY / {{py}} (checks and .py execs run with it).
+/// FLOW_PYTHON wins; else python / python3 / py on PATH (skipping the WindowsApps Store stub).
+pub fn find_python() -> String {
+    static PY: OnceLock<String> = OnceLock::new();
+    PY.get_or_init(|| {
+        if let Ok(p) = std::env::var("FLOW_PYTHON") {
+            if !p.trim().is_empty() {
+                return p;
+            }
+        }
+        for n in ["python", "python3", "py"] {
+            if let Some(p) = ag::which(n, None) {
+                if !p.to_lowercase().contains("windowsapps") {
+                    return pstr(&pyfmt::resolve(Path::new(&p)));
+                }
+            }
+        }
+        "python".to_string()
+    })
+    .clone()
+}
+
+struct Sem {
+    n: Mutex<i64>,
+    cv: Condvar,
+}
+
+impl Sem {
+    fn acquire(&self) -> SemGuard<'_> {
+        let mut g = self.n.lock().unwrap_or_else(|e| e.into_inner());
+        while *g <= 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        *g -= 1;
+        SemGuard(self)
+    }
+}
+
+struct SemGuard<'a>(&'a Sem);
+
+impl Drop for SemGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.n.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.cv.notify_one();
+    }
+}
+
+type Outcome = (String, String, String); // (pass|fail, failure class, reason)
+
+fn fail(c: &str, r: impl Into<String>) -> Outcome {
+    ("fail".into(), c.into(), r.into())
+}
+
+fn pass() -> Outcome {
+    ("pass".into(), String::new(), String::new())
+}
+
+pub struct Engine {
+    pub cfg: Config,
+    state: OnceLock<State>,
+    state_init: Mutex<()>,
+    pub agents: Vec<AgentSpec>,
+    agent_names: HashSet<String>,
+    sems: HashMap<String, Sem>,
+    global_sem: Option<Sem>,
+    session_locks: Mutex<HashMap<(String, String, String), Arc<Mutex<()>>>>,
+    depth: Mutex<usize>,
+    snapshots: Mutex<HashMap<String, Arc<Flow>>>,
+    base_env: Vec<(String, String)>,
+    flow_done: OnceLock<String>,
+}
+
+fn panic_msg(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "panic".into()
+    }
+}
+
+/// os.environ-style key equality (case-insensitive on Windows).
+fn key_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+pub fn env_set(env: &mut Vec<(String, String)>, k: &str, v: impl Into<String>) {
+    let v = v.into();
+    if let Some(e) = env.iter_mut().find(|(x, _)| key_eq(x, k)) {
+        e.1 = v;
+    } else {
+        env.push((k.to_string(), v));
+    }
+}
+
+fn env_del(env: &mut Vec<(String, String)>, k: &str) {
+    env.retain(|(x, _)| !key_eq(x, k));
+}
+
+fn now() -> f64 {
+    pyfmt::now()
+}
+
+impl Engine {
+    pub fn new(mut cfg: Config) -> R<Engine> {
+        // Every path handed to agents and checks must be absolute (agents run with cwd = <run_dir>/work).
+        cfg.home = pyfmt::resolve(&cfg.home);
+        cfg.flows_dir = pyfmt::resolve(&cfg.flows_dir);
+        cfg.agents_dir = pyfmt::resolve(&cfg.agents_dir);
+        cfg.runs_root = pyfmt::resolve(&cfg.runs_root);
+        let agents = ag::load_agents(&cfg.agents_dir, cfg.provider_override.as_deref(), cfg.command_override.as_deref())?;
+        let sems = agents.iter().map(|a| (a.name.clone(), Sem { n: Mutex::new(a.max_parallel), cv: Condvar::new() })).collect();
+        let agent_names = agents.iter().map(|a| a.name.clone()).collect();
+        let base_env: Vec<(String, String)> = match &cfg.home_cfg.inherit_env {
+            Some(allow) => std::env::vars()
+                .filter(|(k, _)| allow.iter().any(|a| if cfg!(windows) { a.eq_ignore_ascii_case(k) } else { a == k }))
+                .collect(),
+            None => std::env::vars().collect(),
+        };
+        let global_sem = cfg.home_cfg.max_parallel.map(|n| Sem { n: Mutex::new(n.max(1)), cv: Condvar::new() });
+        Ok(Engine {
+            cfg,
+            state: OnceLock::new(),
+            state_init: Mutex::new(()),
+            agents,
+            agent_names,
+            sems,
+            global_sem,
+            session_locks: Mutex::new(HashMap::new()),
+            depth: Mutex::new(0),
+            snapshots: Mutex::new(HashMap::new()),
+            base_env,
+            flow_done: OnceLock::new(),
+        })
+    }
+
+    /// Opened on first use: `show` never creates run state.
+    pub fn state(&self) -> R<&State> {
+        if let Some(s) = self.state.get() {
+            return Ok(s);
+        }
+        let _g = self.state_init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = self.state.get() {
+            return Ok(s);
+        }
+        let s = State::open(&self.cfg.runs_root.join("flowrun.db"))?;
+        let _ = self.state.set(s);
+        Ok(self.state.get().unwrap())
+    }
+
+    fn st(&self) -> &State {
+        self.state().expect("state opened")
+    }
+
+    pub fn close(&self) {
+        if let Some(s) = self.state.get() {
+            s.close();
+        }
+    }
+
+    pub fn agent(&self, name: &str) -> Option<&AgentSpec> {
+        self.agents.iter().find(|a| a.name == name)
+    }
+
+    // ------------------------------------------------------------------ helpers
+    /// Progress line on stdout. Never fails.
+    pub fn say(&self, msg: &str) {
+        if !self.cfg.log {
+            return;
+        }
+        use std::io::Write;
+        let line = format!("[{}] {msg}\n", pyfmt::hms(now()));
+        let out = std::io::stdout();
+        let mut l = out.lock();
+        let _ = l.write_all(line.as_bytes());
+        let _ = l.flush();
+    }
+
+    /// The Python given to steps: flowrun.toml `python` (unless FLOW_PYTHON is set), else find_python().
+    pub fn python(&self) -> String {
+        self.cfg.python.clone().unwrap_or_else(find_python)
+    }
+
+    fn core_builtins(&self, run_dir: &str, run_id: &str) -> Vec<(String, String)> {
+        vec![
+            ("home".into(), posix(pstr(&self.cfg.home))),
+            ("run_dir".into(), posix(run_dir)),
+            ("py".into(), posix(self.python())),
+            ("run_id".into(), run_id.into()),
+        ]
+    }
+
+    /// flowrun.toml [vars] and [env], expanded for one run (validated when the config was loaded).
+    fn home_expanded(&self, run_dir: &str, run_id: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let hc = &self.cfg.home_cfg;
+        if hc.vars.is_empty() && hc.env.is_empty() {
+            return (vec![], vec![]);
+        }
+        let mut b = self.core_builtins(run_dir, run_id);
+        b.push(("home_native".into(), pstr(&self.cfg.home)));
+        hc.expand(&b).unwrap_or_default()
+    }
+
+    /// Placeholders every flow gets: home, run_dir, py, run_id + flowrun.toml [vars].
+    pub fn builtins(&self, run_dir: &str, run_id: &str) -> Vec<(String, String)> {
+        let mut b = self.core_builtins(run_dir, run_id);
+        b.extend(self.home_expanded(run_dir, run_id).0);
+        b
+    }
+
+    pub fn new_run_id(&self, flow: &str) -> String {
+        const AL: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut r = pyfmt::rand_u64();
+        let sfx: String = (0..4).map(|_| {
+            let c = AL[(r % 36) as usize] as char;
+            r /= 36;
+            c
+        }).collect();
+        format!("{flow}-{}-{sfx}", pyfmt::compact_stamp(now()))
+    }
+
+    pub fn flow_path(&self, name: &str) -> R<PathBuf> {
+        let p = self.cfg.flows_dir.join(format!("{name}.toml"));
+        if !p.exists() {
+            return Err(Error::Flow(format!("flow {} not found in {}", repr(name), self.cfg.flows_dir.display())));
+        }
+        Ok(p)
+    }
+
+    pub fn load(&self, name_or_path: &str, vars: &[(String, String)], run_dir: &str, run_id: &str) -> R<Flow> {
+        let p = Path::new(name_or_path);
+        let p = if !name_or_path.is_empty() && p.exists() { p.to_path_buf() } else { self.flow_path(name_or_path)? };
+        fl::load(&p, vars, &self.builtins(run_dir, run_id), Some(&self.agent_names))
+    }
+
+    /// $FLOW_DONE: outcome.py next to the exe, else a copy materialized under the runs root.
+    fn flow_done(&self) -> String {
+        self.flow_done
+            .get_or_init(|| {
+                if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+                    let p = d.join("outcome.py");
+                    if p.is_file() {
+                        return posix(pstr(&p));
+                    }
+                }
+                let p = self.cfg.runs_root.join(".flowrun").join("outcome.py");
+                let same = std::fs::read(&p).map(|b| b == OUTCOME_PY.as_bytes()).unwrap_or(false);
+                if !same {
+                    let _ = std::fs::create_dir_all(p.parent().unwrap());
+                    let tmp = p.with_extension(format!("py.{}.tmp", std::process::id()));
+                    if std::fs::write(&tmp, OUTCOME_PY).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                posix(pstr(&p))
+            })
+            .clone()
+    }
+
+    pub fn env(&self, run_dir: &Path, run_id: &str, path: &str, extra: &[(&str, String)]) -> Vec<(String, String)> {
+        let mut e = self.base_env.clone();
+        let m = pstr(run_dir);
+        for (k, v) in [
+            ("FLOW_HOME", posix(pstr(&self.cfg.home))),
+            ("RUN_DIR", posix(&m)),
+            ("RUN_JSON", posix(pstr(&run_dir.join("run.json")))),
+            ("PY", posix(self.python())),
+            ("FLOW_DONE", self.flow_done()),
+            ("FLOWRUN", flowrun_exe()),
+            ("FLOW_RUN_ID", run_id.to_string()),
+            ("FLOW_STEP", path.to_string()),
+            ("FLOW_RUN_DIR", m.clone()),
+            ("PYTHONUTF8", "1".into()),
+            ("PYTHONIOENCODING", "utf-8".into()),
+            ("ENABLE_CLAUDEAI_MCP_SERVERS", "false".into()),
+        ] {
+            env_set(&mut e, k, v);
+        }
+        for k in RUN_SCOPED_ENV {
+            env_del(&mut e, k);
+        }
+        for k in &self.cfg.home_cfg.clear_env {
+            env_del(&mut e, k);
+        }
+        for (k, v) in self.home_expanded(&m, run_id).1 {
+            env_set(&mut e, &k, v);
+        }
+        for (k, v) in &self.cfg.extra_env {
+            env_set(&mut e, k, v.clone());
+        }
+        for (k, v) in extra {
+            env_set(&mut e, k, v.clone());
+        }
+        e
+    }
+
+    // ------------------------------------------------------------------ start / resume
+    /// Create the run (validates the flow first) and return its id. Does not execute.
+    pub fn start(&self, name: &str, vars: &[(String, String)], parent: Option<&str>, parent_step: Option<&str>,
+                 item_index: Option<i64>, run_id: Option<&str>) -> R<String> {
+        let rid = match run_id {
+            Some(r) => r.to_string(),
+            None => self.new_run_id(name),
+        };
+        let run_dir = self.cfg.runs_root.join(&rid);
+        let run_dir_s = pstr(&run_dir);
+        let f = self.load(name, vars, &run_dir_s, &rid)?; // raises before anything is created
+        let vars_j = J::Object(vars.iter().map(|(k, v)| (k.clone(), J::String(v.clone()))).collect::<Map<_, _>>());
+        let _lock = FileLock::acquire(&self.cfg.runs_root.join(".locks").join(format!("{rid}.create.lock")))?;
+        let st = self.state()?;
+        st.reserve_run(&rid, &f.name, &vars_j, &run_dir_s, parent, parent_step, item_index)?;
+        if run_dir.is_dir() {
+            if run_id.is_none() {
+                return Err(Error::Exists(format!("{}: {}", if cfg!(windows) { "[WinError 183] Cannot create a file when that file already exists" } else { "[Errno 17] File exists" }, repr(&run_dir_s))));
+            }
+        } else {
+            std::fs::create_dir_all(&run_dir).map_err(|e| Error::Other(format!("{}: {}", ag::py_oserror(&e), repr(&run_dir_s))))?;
+        }
+        let ftext = pyfmt::read_text_lossy(&f.path)?;
+        let mut snapshots = vec![("flow.toml", ftext), ("vars.json", dumps_indent1(&vars_j))];
+        if !f.prompt_files.is_empty() {
+            let mut pm = Map::new();
+            for (k, v) in &f.prompt_files {
+                pm.insert(k.clone(), J::String(v.clone()));
+            }
+            snapshots.push(("prompts.json", dumps_indent1(&J::Object(pm))));
+        }
+        for (fname, text) in snapshots {
+            let tmp = run_dir.join(format!("{fname}.tmp"));
+            pyfmt::write_text(&tmp, &text)?;
+            std::fs::rename(&tmp, run_dir.join(fname))?;
+        }
+        st.publish_run(&rid, &json!({"flow": f.name, "vars": vars_j}))?;
+        Ok(rid)
+    }
+
+    pub fn snapshot_flow(&self, rid: &str) -> R<Arc<Flow>> {
+        if let Some(f) = self.snapshots.lock().unwrap_or_else(|e| e.into_inner()).get(rid) {
+            return Ok(f.clone());
+        }
+        let r = self.state()?.run(rid)?.ok_or_else(|| Error::Other(format!("'no run {rid}'")))?;
+        let vars: Vec<(String, String)> = match serde_json::from_str::<J>(&r.vars) {
+            Ok(J::Object(m)) => m.iter().map(|(k, v)| (k.clone(), pyfmt::json_str(v))).collect(),
+            _ => vec![],
+        };
+        let run_dir = PathBuf::from(&r.run_dir);
+        let frozen_prompts: HashMap<String, String> = {
+            let pp = run_dir.join("prompts.json");
+            if pp.is_file() {
+                let raw = std::fs::read_to_string(&pp)
+                    .map_err(|e| Error::Flow(format!("{}: {e}", pp.display())))?;
+                serde_json::from_str::<HashMap<String, String>>(&raw)
+                    .map_err(|e| Error::Flow(format!("{}: invalid prompts snapshot: {e}", pp.display())))?
+            } else {
+                HashMap::new()
+            }
+        };
+        let f = Arc::new(fl::load_with_prompts(&run_dir.join("flow.toml"), &vars, &self.builtins(&r.run_dir, rid),
+                                               Some(&self.agent_names), Some(&frozen_prompts))?);
+        self.snapshots.lock().unwrap_or_else(|e| e.into_inner()).insert(rid.to_string(), f.clone());
+        Ok(f)
+    }
+
+    fn refuse_creating(r: &crate::state::RunRow) -> R<()> {
+        if r.status == "creating" {
+            return Err(Error::NotReady(format!(
+                "run {} is still being created (or its creation was interrupted) and cannot run; re-run the same start (e.g. flowrun start <flow> --run-id {}) to finish creating it",
+                r.id, r.id)));
+        }
+        Ok(())
+    }
+
+    /// Run (or resume) a run to the end. Returns the final run status.
+    pub fn execute(&self, rid: &str) -> R<String> {
+        let r = self.state()?.run(rid)?.ok_or_else(|| Error::Other(format!("'no run {rid}'")))?;
+        Self::refuse_creating(&r)?;
+        *self.depth.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let res = self.execute_inner(rid, Path::new(&r.run_dir));
+        let mut d = self.depth.lock().unwrap_or_else(|e| e.into_inner());
+        *d -= 1;
+        if *d == 0 {
+            drop(d);
+            self.close();
+        }
+        res
+    }
+
+    /// Forced resume of an aborted run: clear the abort flag and re-open what the abort skipped.
+    pub fn reopen_aborted(&self, rid: &str) -> R<i64> {
+        let r = self.state()?.run(rid)?.ok_or_else(|| Error::Other(format!("'no run {rid}'")))?;
+        let _l = FileLock::acquire(&Path::new(&r.run_dir).join(".runner.lock"))?;
+        let st = self.st();
+        st.tx(|| self.reopen_aborted_tx(rid))
+    }
+
+    fn reopen_aborted_tx(&self, rid: &str) -> R<i64> {
+        let st = self.st();
+        let _ = self.snapshot_flow(rid)?;
+        st.clear_abort(rid)?;
+        let mut n = 0i64;
+        let mut todo = vec![rid.to_string()];
+        while let Some(r) = todo.pop() {
+            let kids = st.tx(|| {
+                let mut rows: Vec<(String, String)> = st
+                    .q("select path, reason from steps where run = ? and status = 'skipped' and reason in ('run aborted', 'never became ready')", &[r.as_str().into()])?
+                    .iter()
+                    .map(|x| (x[0].s(), x[1].s()))
+                    .collect();
+                let row_r = st.run(&r)?;
+                if r != rid && row_r.as_ref().is_some_and(|x| x.status != "aborted") && !rows.iter().any(|x| x.1 == "run aborted") {
+                    rows.clear(); // a descendant the abort never reached
+                }
+                let mut reopened: Vec<String> = vec![];
+                let mut seen = HashSet::new();
+                for (p, _) in &rows {
+                    if seen.insert(p.clone()) {
+                        reopened.push(p.clone());
+                    }
+                }
+                for p in &reopened {
+                    st.update_step(&r, p, &[F::Status("pending"), F::Reason(String::new()), F::Finished(None)])?;
+                }
+                if !rows.is_empty() {
+                    let cleanups = self.cleanup_paths(&r)?;
+                    for row in st.q("select path from steps where run = ? and status = 'skipped'", &[r.as_str().into()])? {
+                        let p = row[0].s();
+                        let pre = format!("{p}/");
+                        if reopened.iter().any(|x| x.starts_with(&pre)) {
+                            st.update_step(&r, &p, &[F::Status("pending"), F::Reason(String::new()), F::Finished(None)])?;
+                            if seen.insert(p.clone()) {
+                                reopened.push(p);
+                            }
+                        }
+                    }
+                    for row in st.q("select path, status from steps where run = ?", &[r.as_str().into()])? {
+                        let (p, status) = (row[0].s(), row[1].s());
+                        let parent = p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+                        if cleanups.contains(&p) && !seen.contains(&p) && is_done(&status) && (parent.is_empty() || seen.contains(&parent)) {
+                            st.update_step(&r, &p, &[F::Status("pending"), F::Reason(String::new()), F::Finished(None), F::Started(None),
+                                                    F::Attempts(0), F::CheckAttempts(0), F::Outcome(""), F::FailureClass(String::new()),
+                                                    F::Feedback(String::new()), F::Phase("")])?;
+                            seen.insert(p.clone());
+                            reopened.push(p);
+                            n += 1;
+                        }
+                    }
+                }
+                n += rows.len() as i64;
+                Ok(st.q("select id, status from runs where parent = ?", &[r.as_str().into()])?.iter().map(|x| x[0].s()).collect::<Vec<_>>())
+            })?;
+            todo.extend(kids);
+        }
+        st.event_j(rid, None, "abort_cleared", &json!({"reopened_steps": n}))?;
+        Ok(n)
+    }
+
+    fn cleanup_paths(&self, rid: &str) -> R<HashSet<String>> {
+        let mut out = HashSet::new();
+        let f = self.snapshot_flow(rid)?;
+        fn walk(steps: &[Step], prefix: &str, out: &mut HashSet<String>) {
+            for s in steps {
+                if s.is_cleanup() {
+                    out.insert(format!("{prefix}{}", s.id));
+                }
+                walk(&s.substeps, &format!("{prefix}{}/", s.id), out);
+            }
+        }
+        walk(&f.steps, "", &mut out);
+        Ok(out)
+    }
+
+    fn execute_inner(&self, rid: &str, run_dir: &Path) -> R<String> {
+        let _lock = FileLock::acquire(&run_dir.join(".runner.lock"))?;
+        let st = self.st();
+        if let Some(r) = st.run(rid)? {
+            Self::refuse_creating(&r)?; // re-read under the lock: nothing changed yet
+        }
+        let f = self.snapshot_flow(rid)?;
+        let n = st.reset_running(rid)?;
+        if n > 0 {
+            st.event_j(rid, None, "resumed", &json!({"reset_running": n}))?;
+            self.say(&format!("{rid}: resumed, {n} interrupted step(s) back to pending"));
+        }
+        st.set_run(rid, "running", "")?;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<(String, String)> {
+            let (mut status, mut reason) = self.run_steps(rid, run_dir, &f.steps, "", "")?;
+            if status == "passed" {
+                let not_ok: Vec<String> = st.steps(rid)?.into_iter().filter(|x| !is_ok(&x.status)).map(|x| x.path).collect();
+                if !not_ok.is_empty() {
+                    status = "failed".into();
+                    reason = format!("steps not passed: {}", list_repr(&not_ok[..not_ok.len().min(10)]));
+                }
+            }
+            Ok((status, reason))
+        }));
+        let (mut status, mut reason) = match res {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => {
+                st.event(rid, None, "engine_error", &format!("Traceback: {e}"))?;
+                ("failed".into(), format!("engine error: {e}"))
+            }
+            Err(p) => {
+                let m = panic_msg(&*p);
+                st.event(rid, None, "engine_error", &format!("panic: {m}"))?;
+                ("failed".into(), format!("engine error: {m}"))
+            }
+        };
+        if st.abort_requested(rid)? && status != "passed" {
+            status = "aborted".into();
+            if reason.is_empty() {
+                reason = "aborted by request".into();
+            }
+        }
+        st.set_run(rid, &status, &reason)?;
+        st.event_j(rid, None, "finished", &json!({"status": status, "reason": reason}))?;
+        self.write_status(rid, run_dir)?;
+        self.say(&format!("{rid}: {status}{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") }));
+        Ok(status)
+    }
+
+    fn write_status(&self, rid: &str, run_dir: &Path) -> R<()> {
+        let st = self.st();
+        let r = st.run(rid)?;
+        let steps: Vec<J> = st
+            .steps(rid)?
+            .into_iter()
+            .map(|s| json!({"path": s.path, "status": s.status, "attempts": s.attempts, "check_attempts": s.check_attempts,
+                            "failure_class": s.failure_class, "reason": s.reason}))
+            .collect();
+        let d = json!({
+            "run": rid,
+            "status": r.as_ref().map(|x| x.status.clone()).unwrap_or_else(|| "?".into()),
+            "reason": r.as_ref().map(|x| x.reason.clone()).unwrap_or_default(),
+            "steps": steps,
+        });
+        let tmp = run_dir.join("flow_status.json.tmp");
+        pyfmt::write_text(&tmp, &dumps_indent1(&d))?;
+        std::fs::rename(&tmp, run_dir.join("flow_status.json"))?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ the DAG
+    /// Run a list of sibling steps to completion. (status, reason): passed only when every step
+    /// ended passed or soft_failed.
+    fn run_steps(&self, rid: &str, run_dir: &Path, steps: &[Step], prefix: &str, feedback: &str) -> R<(String, String)> {
+        let st = self.st();
+        st.tx(|| {
+            for s in steps {
+                st.ensure_step(rid, &format!("{prefix}{}", s.id))?;
+            }
+            Ok(())
+        })?;
+        let mut crashed: HashMap<String, String> = HashMap::new();
+        let status_of = |sid: &str, crashed: &HashMap<String, String>| -> R<String> {
+            if crashed.contains_key(sid) {
+                return Ok("failed".into());
+            }
+            Ok(st.step(rid, &format!("{prefix}{sid}"))?.status)
+        };
+        let by_id: HashMap<&str, &Step> = steps.iter().map(|s| (s.id.as_str(), s)).collect();
+        std::thread::scope(|sc| -> R<()> {
+            let (tx, rx) = std::sync::mpsc::channel::<(String, Result<R<()>, String>)>();
+            let mut running: HashSet<String> = HashSet::new();
+            loop {
+                let aborting = st.abort_requested(rid)?;
+                let mut progressed = false;
+                // statuses of this list, refreshed per scan; this thread's own writes update it
+                let mut stat: HashMap<String, String> = HashMap::new();
+                let all = st.step_statuses(rid)?;
+                for s in steps {
+                    let v = if crashed.contains_key(&s.id) { "failed".into() } else { all.get(&format!("{prefix}{}", s.id)).cloned().unwrap_or_default() };
+                    stat.insert(s.id.clone(), v);
+                }
+                for s in steps {
+                    if stat[&s.id] != "pending" || running.contains(&s.id) {
+                        continue;
+                    }
+                    let needs: Vec<&str> = s.after.iter().map(|n| stat.get(n).map(|x| x.as_str()).unwrap_or("")).collect();
+                    if needs.iter().any(|n| !is_done(n)) {
+                        continue;
+                    }
+                    let bad: Vec<String> = s.after.iter().zip(&needs).filter(|(_, x)| !is_ok(x)).map(|(n, _)| n.clone()).collect();
+                    let path = format!("{prefix}{}", s.id);
+                    if s.kind() == Kind::Group {
+                        if let Some(x) = self.settle_group(rid, prefix, s, steps, &bad, &stat, aborting)? {
+                            stat.insert(s.id.clone(), x);
+                            progressed = true;
+                        }
+                        continue;
+                    }
+                    if aborting && !s.is_cleanup() {
+                        self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())])?;
+                        stat.insert(s.id.clone(), "skipped".into());
+                        progressed = true;
+                        continue;
+                    }
+                    if !bad.is_empty() && !s.is_cleanup() {
+                        self.finish(rid, &path, "skipped", &[F::Reason(format!("after failed: {}", list_repr(&bad)))])?;
+                        stat.insert(s.id.clone(), "skipped".into());
+                        progressed = true;
+                        continue;
+                    }
+                    if self.group_stopped(s, steps, &stat) {
+                        let r = format!("group {} stopped", s.group.as_deref().unwrap_or(""));
+                        self.finish(rid, &path, "skipped", &[F::Reason(r)])?;
+                        stat.insert(s.id.clone(), "skipped".into());
+                        progressed = true;
+                        continue;
+                    }
+                    st.update_step(rid, &path, &[F::Status("running"), F::Started(Some(now()))])?;
+                    stat.insert(s.id.clone(), "running".into());
+                    running.insert(s.id.clone());
+                    let tx = tx.clone();
+                    let sid = s.id.clone();
+                    let step: &Step = by_id[s.id.as_str()];
+                    std::thread::Builder::new()
+                        .name(format!("flow-{}", tail(rid, 4)))
+                        .spawn_scoped(sc, move || {
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_step_safe(rid, run_dir, step, prefix, feedback)))
+                                .map_err(|p| panic_msg(&*p));
+                            let _ = tx.send((sid, r));
+                        })
+                        .map_err(|e| Error::Other(format!("can't start new thread: {e}")))?;
+                    progressed = true;
+                }
+                if running.is_empty() {
+                    if progressed {
+                        continue;
+                    }
+                    break;
+                }
+                let (sid, res) = rx.recv().map_err(|e| Error::Other(e.to_string()))?;
+                running.remove(&sid);
+                let path = format!("{prefix}{sid}");
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => self.worker_died(rid, &path, &e.to_string(), &mut crashed, &sid),
+                    Err(m) => self.worker_died(rid, &path, &m, &mut crashed, &sid),
+                }
+                let x = status_of(&sid, &crashed)?;
+                if !is_done(&x) {
+                    self.worker_died(rid, &path, &format!("worker left the step {x}"), &mut crashed, &sid);
+                }
+            }
+            Ok(())
+        })?;
+        // Anything never started (unreachable) is skipped.
+        for s in steps {
+            if status_of(&s.id, &crashed)? == "pending" {
+                self.finish(rid, &format!("{prefix}{}", s.id), "skipped", &[F::Reason("never became ready".into())])?;
+            }
+        }
+        let mut stats = vec![];
+        for s in steps {
+            stats.push((s.id.clone(), status_of(&s.id, &crashed)?));
+        }
+        let failed: Vec<&String> = stats.iter().filter(|(_, x)| !is_done(x) || x == "failed").map(|(i, _)| i).collect();
+        let skipped: Vec<String> = stats.iter().filter(|(_, x)| x == "skipped").map(|(i, _)| i.clone()).collect();
+        if let Some(first) = failed.first() {
+            if let Some(c) = crashed.get(*first) {
+                return Ok(("failed".into(), head(&format!("{first}: {c}"), 500).to_string()));
+            }
+            let row = st.step(rid, &format!("{prefix}{first}"))?;
+            return Ok(("failed".into(), head(&format!("{first}: {}", row.reason), 500).to_string()));
+        }
+        if !skipped.is_empty() && !st.abort_requested(rid)? {
+            return Ok(("failed".into(), format!("skipped: {}", list_repr(&skipped))));
+        }
+        if !skipped.is_empty() {
+            return Ok(("aborted".into(), "run aborted".into()));
+        }
+        if stats.iter().any(|(_, x)| !is_ok(x)) {
+            return Ok(("failed".into(), "a step ended without an OK status".into()));
+        }
+        Ok(("passed".into(), String::new()))
+    }
+
+    fn worker_died(&self, rid: &str, path: &str, e: &str, crashed: &mut HashMap<String, String>, sid: &str) {
+        let st = self.st();
+        let r = st.event(rid, Some(path), "engine_error", e).and_then(|_| {
+            self.finish(rid, path, "failed", &[F::FailureClass("hard".into()), F::Reason(head(&format!("engine error: {e}"), 1000).to_string())])
+        });
+        if let Err(e2) = r {
+            crashed.insert(sid.to_string(), format!("engine error: {e}; recording it failed: {e2}"));
+        }
+    }
+
+    fn group_members<'a>(&self, group_name: &str, steps: &'a [Step]) -> Vec<&'a Step> {
+        steps.iter().filter(|s| s.group.as_deref() == Some(group_name)).collect()
+    }
+
+    fn group_stopped(&self, s: &Step, steps: &[Step], stat: &HashMap<String, String>) -> bool {
+        let Some(r) = s.group.as_deref().filter(|r| !r.is_empty()) else { return false };
+        self.group_members(r, steps)
+            .iter()
+            .any(|m| stat.get(&m.id).map(|x| x.as_str()) == Some("failed") && m.on_fail.as_deref() == Some("stop_group"))
+    }
+
+    /// Finish the group body once its dependencies and members are done. Some(status) when it settled.
+    fn settle_group(&self, rid: &str, prefix: &str, body: &Step, steps: &[Step], bad_needs: &[String],
+                    stat: &HashMap<String, String>, aborting: bool) -> R<Option<String>> {
+        let members = self.group_members(&body.id, steps);
+        let stats: Vec<(String, String)> = members.iter().map(|m| (m.id.clone(), stat.get(&m.id).cloned().unwrap_or_default())).collect();
+        if stats.iter().any(|(_, x)| !is_done(x)) {
+            return Ok(None);
+        }
+        let path = format!("{prefix}{}", body.id);
+        if aborting {
+            self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())])?;
+            return Ok(Some("skipped".into()));
+        }
+        let bad: Vec<(String, String)> = stats.into_iter().filter(|(_, x)| !is_ok(x)).collect();
+        if !bad_needs.is_empty() {
+            let mut r = format!("group dependencies not passed: {}", list_repr(bad_needs));
+            if !bad.is_empty() {
+                r.push_str(&format!("; members: {}", dict_repr(&bad)));
+            }
+            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(r)])?;
+            Ok(Some("failed".into()))
+        } else if !bad.is_empty() {
+            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(format!("group members not passed: {}", dict_repr(&bad)))])?;
+            Ok(Some("failed".into()))
+        } else {
+            self.finish(rid, &path, "passed", &[])?;
+            Ok(Some("passed".into()))
+        }
+    }
+
+    fn finish(&self, rid: &str, path: &str, status: &str, kw: &[F]) -> R<()> {
+        let st = self.st();
+        let mut all = vec![F::StatusS(status.to_string()), F::Finished(Some(now()))];
+        all.extend(kw.iter().cloned());
+        let reason = kw.iter().find_map(|f| if let F::Reason(r) = f { Some(r.clone()) } else { None }).unwrap_or_default();
+        st.tx(|| {
+            st.update_step(rid, path, &all)?;
+            st.event(rid, Some(path), status, &reason)
+        })?;
+        self.say(&format!("{rid} {path}: {status}{}", if reason.is_empty() { String::new() } else { format!(" - {reason}") }));
+        Ok(())
+    }
+
+    fn run_step_safe(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, feedback: &str) -> R<()> {
+        let path = format!("{prefix}{}", s.id);
+        if let Err(e) = self.run_step(rid, run_dir, s, prefix, feedback) {
+            let st = self.st();
+            st.event(rid, Some(&path), "engine_error", &format!("Traceback: {e}"))?;
+            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(format!("engine error: {e}"))])?;
+        }
+        Ok(())
+    }
+
+    fn abort_probe<'a>(&'a self, rid: &'a str, s: &Step) -> Option<impl Fn() -> bool + 'a> {
+        if s.is_cleanup() {
+            return None; // required cleanup runs on
+        }
+        Some(move || self.st().abort_requested(rid).unwrap_or(false))
+    }
+
+    // ------------------------------------------------------------------ one step
+    fn attempts(s: &Step) -> i64 {
+        if let Some(c) = &s.check {
+            c.max_attempts.max(1)
+        } else if let Some(r) = &s.retry {
+            r.max_attempts.max(1)
+        } else {
+            1
+        }
+    }
+
+    fn run_step(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, outer_feedback: &str) -> R<()> {
+        let path = format!("{prefix}{}", s.id);
+        match s.kind() {
+            Kind::Loop => return self.run_loop(rid, run_dir, s, prefix),
+            Kind::ForEach => return self.run_for_each(rid, run_dir, s, prefix),
+            _ => {}
+        }
+        let st = self.st();
+        let row = st.step(rid, &path)?;
+        let mut feedback = if row.feedback.is_empty() { outer_feedback.to_string() } else { row.feedback.clone() };
+        let mut attempts_done = row.attempts;
+        let mut checks_done = row.check_attempts;
+        let max_att = Self::attempts(s);
+        let soft = s.retry.as_ref().is_some_and(|r| r.on_fail == "continue");
+        let (mut last_reason, mut last_class) = (row.reason.clone(), row.failure_class.clone());
+        let probe = self.abort_probe(rid, s);
+        let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);
+        let aborted = || abort.is_some_and(|f| f());
+        while attempts_done < max_att {
+            if aborted() {
+                return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+            }
+            let n = attempts_done + 1;
+            st.event_j(rid, Some(&path), "attempt", &json!({"n": n}))?;
+            let outcome = if s.kind() == Kind::Run { self.run_cmd(rid, run_dir, s, &path, n, abort) } else { self.agent_attempt(rid, run_dir, s, &path, n, &feedback, abort) };
+            let (mut res, mut fclass, mut reason) = match outcome {
+                Ok(o) => o,
+                Err(Error::Containment(m)) => self.containment_failed(rid, &path, &m)?,
+                Err(e) => return Err(e),
+            };
+            if res != "pass" && aborted() {
+                return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+            }
+            if res == "pass" && s.check.is_some() {
+                let r = match self.check(rid, run_dir, s, &path, n, abort) {
+                    Ok(x) => Some(x),
+                    Err(Error::Containment(m)) => {
+                        (res, fclass, reason) = self.containment_failed(rid, &path, &m)?;
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some((ok, check_out)) = r {
+                    checks_done += 1;
+                    if !ok && aborted() {
+                        return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason("run aborted".into())]);
+                    }
+                    if ok {
+                        return self.finish(rid, &path, "passed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Outcome("pass"),
+                                                                   F::Feedback(String::new()), F::FailureClass(String::new()), F::Reason(String::new())]);
+                    }
+                    res = "fail".into();
+                    fclass = "check".into();
+                    reason = format!("check failed: {}", tail(pystrip(&check_out), 400));
+                    feedback = check_out;
+                }
+            } else if res == "pass" {
+                return self.finish(rid, &path, "passed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Outcome("pass"),
+                                                           F::Feedback(String::new()), F::FailureClass(String::new()), F::Reason(String::new())]);
+            }
+            let _ = res;
+            attempts_done = n;
+            last_reason = reason.clone();
+            last_class = fclass.clone();
+            let fb = if feedback.is_empty() { reason.clone() } else { feedback.clone() };
+            let fields = [F::Attempts(n), F::CheckAttempts(checks_done), F::Outcome("fail"), F::FailureClass(fclass.clone()),
+                          F::Reason(head(&reason, 1000).to_string()), F::Feedback(tail(&fb, 6000).to_string())];
+            if fclass == "hard" || attempts_done >= max_att {
+                return self.finish(rid, &path, if soft { "soft_failed" } else { "failed" }, &fields);
+            }
+            st.update_step(rid, &path, &fields)?;
+            if fclass == "transient" && feedback.is_empty() {
+                feedback = format!("The previous attempt failed (transient): {reason}");
+            }
+            self.say(&format!("{rid} {path}: attempt {n} failed ({fclass}): {}; retrying", head(&reason, 200)));
+            let base_backoff = s.retry.as_ref().map(|r| r.backoff).unwrap_or(0.0);
+            if base_backoff > 0.0 {
+                let wait = (base_backoff * 2.0_f64.powi((n - 1).min(10) as i32)).min(60.0);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(wait);
+                while std::time::Instant::now() < until {
+                    if aborted() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        // resumed with every attempt already used
+        self.finish(rid, &path, if soft { "soft_failed" } else { "failed" },
+                    &[F::FailureClass(last_class), F::Reason(head(&last_reason, 1000).to_string())])
+    }
+
+    fn containment_failed(&self, rid: &str, path: &str, e: &str) -> R<Outcome> {
+        self.st().event(rid, Some(path), "containment_failed", e)?;
+        Ok(fail("transient", head(&format!("process containment failed: {e}"), 1000)))
+    }
+
+    fn session_lock(&self, key: (String, String, String)) -> Arc<Mutex<()>> {
+        self.session_locks.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agent_attempt(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, feedback: &str,
+                     abort: Option<&dyn Fn() -> bool>) -> R<Outcome> {
+        let Some(spec) = s.agent().and_then(|a| self.agent(a)) else {
+            return Ok(fail("hard", format!("unknown agent {}", s.agent().map(repr).unwrap_or("None".into()))));
+        };
+        let st = self.st();
+        let grp = s.thread().unwrap_or("").to_string();
+        let logs = run_dir.join("logs");
+        let safe = pyfmt::safe_name(path);
+        let outcome_file = run_dir.join("outcomes").join(format!("{safe}.{n}.{}.json", (now() * 1000.0) as i64));
+        std::fs::create_dir_all(outcome_file.parent().unwrap())?;
+        let timeout = s.timeout.filter(|t| *t != 0.0).unwrap_or(spec.timeout);
+        let lock = (!grp.is_empty()).then(|| self.session_lock((rid.to_string(), spec.name.clone(), grp.clone())));
+        let _g = lock.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut sid: Option<String> = None;
+        if !grp.is_empty() {
+            if let Some((prov, id)) = st.session(rid, &spec.name, &grp)? {
+                if prov == spec.provider {
+                    sid = Some(id);
+                }
+            }
+        }
+        let mut res: Option<ag::AgentResult> = None;
+        for fresh_retry in [false, true] {
+            let prompt = ag::build_prompt(spec, &s.title, &s.prompt, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
+            let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(&outcome_file))]);
+            let workdir = run_dir.join("work");
+            let _ = std::fs::create_dir(&workdir);
+            {
+                let _gslot = self.global_sem.as_ref().map(|g| g.acquire());
+                let _slot = self.sems[&spec.name].acquire();
+                if abort.is_some_and(|f| f()) {
+                    st.event(rid, Some(path), "not_started", "run aborted while waiting for an agent slot")?;
+                    return Ok(fail("transient", "not started: run aborted"));
+                }
+                self.say(&format!("{rid} {path}: agent {} ({}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
+                res = Some(ag::run_agent(spec, &prompt, sid.as_deref(), &env, &workdir, &unique(&logs.join(format!("{safe}.{n}.log"))),
+                                         abort, Some(timeout))?);
+            }
+            let r = res.as_ref().unwrap();
+            st.event_j(rid, Some(path), "agent_exit",
+                       &json!({"rc": r.rc, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
+            if !grp.is_empty() && r.rc == 0 {
+                if let Some(id) = r.session_id.as_deref().filter(|x| !x.is_empty()) {
+                    st.save_session(rid, &spec.name, &grp, &spec.provider, id)?;
+                }
+            }
+            if let Some(old) = sid.clone() {
+                if r.rc != 0 && !r.timed_out && !abort.is_some_and(|f| f()) && !outcome_file.exists() && !fresh_retry {
+                    // A resumed session can be gone: start a fresh one once (never after a timeout or an abort).
+                    st.drop_session(rid, &spec.name, &grp)?;
+                    st.event_j(rid, Some(path), "session_reset", &json!({"old": old}))?;
+                    sid = None;
+                    continue;
+                }
+            }
+            break;
+        }
+        let Some(res) = res else { return Ok(fail("transient", "agent did not start")) };
+        if outcome_file.exists() {
+            let d: J = match std::fs::read(&outcome_file).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| serde_json::from_str(&t).ok()) {
+                Some(d) => d,
+                None => return Ok(fail("transient", "outcome file unreadable")),
+            };
+            let J::Object(d) = d else { return Err(Error::Other("outcome file is not a JSON object".into())) };
+            if d.get("outcome").and_then(|x| x.as_str()) != Some("pass") {
+                let fc = d.get("failure_class").map(pyfmt::json_str).unwrap_or_else(|| "transient".into());
+                let fc = if fc == "transient" || fc == "hard" { fc } else { "transient".into() };
+                return Ok(fail(&fc, d.get("reason").map(pyfmt::json_str).unwrap_or_default()));
+            }
+            if res.timed_out {
+                return Ok(fail("transient", format!("agent recorded pass but timed out after {timeout:.0}s")));
+            }
+            if res.rc != 0 {
+                return Ok(fail("transient", format!("agent recorded pass but exited {}: {}", res.rc, tail(&res.summary, 300))));
+            }
+            return Ok(pass());
+        }
+        if res.timed_out {
+            return Ok(fail("transient", format!("agent timed out after {timeout:.0}s")));
+        }
+        Ok(fail("transient", format!("agent exited {} without recording an outcome: {}", res.rc, tail(&res.summary, 300))))
+    }
+
+    /// Shared command resolution for `[steps.run]` and `[steps.check]`:
+    /// expands `$PY`/`{py}`, resolves relative script paths against `FLOW_HOME` (files only, never directories),
+    /// and auto-prefixes `.py` and `.sh` scripts.
+    fn resolve_cmd(&self, raw: &[String]) -> Vec<String> {
+        let py = posix(self.python());
+        let mut cmd: Vec<String> = raw.iter().map(|c| if c == "$PY" || c == "{py}" { py.clone() } else { c.clone() }).collect();
+        if !pyfmt::is_abs(&cmd[0]) {
+            let first = &cmd[0];
+            let under_home = self.cfg.home.join(pyfmt::path_str(first));
+            let is_script = first.contains('/') || first.contains('\\') || first.ends_with(".py") || first.ends_with(".sh");
+            if under_home.is_file() || (is_script && !under_home.is_dir()) {
+                cmd[0] = pstr(&under_home);
+            }
+        }
+        if cmd[0].ends_with(".py") {
+            let mut c = vec![py, "-X".into(), "utf8".into(), "-I".into()];
+            c.extend(cmd);
+            c
+        } else if cmd[0].ends_with(".sh") {
+            let mut c = vec!["bash".into()];
+            c.extend(cmd);
+            c
+        } else {
+            cmd
+        }
+    }
+
+    fn run_cmd(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<Outcome> {
+        let ex = s.run.as_ref().unwrap();
+        let cmd = self.resolve_cmd(&ex.command);
+        let safe = pyfmt::safe_name(path);
+        let timeout = s.timeout.filter(|t| *t != 0.0).unwrap_or(ex.timeout);
+        let r = ag::run_process(&cmd, None, &self.env(run_dir, rid, path, &[]), run_dir, timeout, &unique(&run_dir.join("logs").join(format!("{safe}.{n}.log"))), abort)?;
+        self.st().event_j(rid, Some(path), "exec_exit",
+                          &json!({"rc": r.rc, "timed_out": r.timed_out, "out": tail(&r.stdout, 600), "err": tail(&r.stderr, 600)}))?;
+        if r.rc == 0 && !r.timed_out {
+            return Ok(pass());
+        }
+        if r.timed_out {
+            return Ok(fail("transient", format!("timed out after {timeout:.0}s")));
+        }
+        let text = pystrip(&format!("{}\n{}", pystrip(&r.stderr), pystrip(&r.stdout))).to_string();
+        let reason = format!("exit {}: {}", r.rc, tail(&text, 400));
+        if ex.retry_codes.contains(&r.rc) {
+            return Ok(fail("transient", reason));
+        }
+        Ok(fail("hard", reason))
+    }
+
+    fn check(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<(bool, String)> {
+        let c = s.check.as_ref().unwrap();
+        let cmd = self.resolve_cmd(&c.command);
+        let safe = pyfmt::safe_name(path);
+        let env = self.env(run_dir, rid, path, &[("FLOW_ITERATION", n.to_string())]);
+        let r = ag::run_process(&cmd, None, &env, run_dir, c.timeout * self.cfg.check_timeout_scale,
+                                &unique(&run_dir.join("logs").join(format!("{safe}.check.{n}.log"))), abort)?;
+        let text = pystrip(&format!("{}\n{}", pystrip(&r.stdout), pystrip(&r.stderr))).to_string();
+        self.st().event_j(rid, Some(path), "check", &json!({"rc": r.rc, "timed_out": r.timed_out, "out": tail(&text, 1500)}))?;
+        if r.timed_out {
+            return Ok((false, format!("check timed out after {:.0}s", c.timeout)));
+        }
+        Ok((r.rc == 0, if text.is_empty() { format!("check exited {}", r.rc) } else { text }))
+    }
+
+    // ------------------------------------------------------------------ loops
+    fn run_loop(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str) -> R<()> {
+        let st = self.st();
+        let path = format!("{prefix}{}", s.id);
+        let c = s.check.as_ref().unwrap();
+        let row = st.step(rid, &path)?;
+        let mut passes_done = row.attempts;
+        let mut checks_done = row.check_attempts;
+        let mut phase = row.phase.clone();
+        let mut feedback = row.feedback.clone();
+        let max_pass = c.max_attempts.max(1);
+        let probe = self.abort_probe(rid, s);
+        let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);
+        let aborted = || abort.is_some_and(|f| f());
+        let sub = format!("{path}/");
+        while passes_done < max_pass {
+            let n = passes_done + 1;
+            if aborted() {
+                return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+            }
+            if phase != "check" {
+                if phase != "children" {
+                    st.tx(|| {
+                        st.reset_subtree(rid, &sub)?;
+                        st.update_step(rid, &path, &[F::Phase("children")])
+                    })?;
+                    st.event_j(rid, Some(&path), "loop_pass", &json!({"n": n}))?;
+                    self.say(&format!("{rid} {path}: loop pass {n}/{max_pass}"));
+                } else {
+                    st.event_j(rid, Some(&path), "loop_pass_resumed", &json!({"n": n}))?;
+                }
+                let (status, reason) = self.run_steps(rid, run_dir, &s.substeps, &sub, &feedback)?;
+                if status == "aborted" || (status != "passed" && aborted()) {
+                    return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+                }
+                if status != "passed" {
+                    let hard = st.steps(rid)?.iter().any(|r| r.failure_class == "hard" && r.status == "failed" && r.path.starts_with(&sub));
+                    passes_done = n;
+                    phase = String::new();
+                    feedback = format!("Pass {n} did not finish: {reason}");
+                    let fields = |reason: String| {
+                        vec![F::Attempts(n), F::Phase(""), F::Outcome("fail"), F::Reason(reason), F::Feedback(feedback.clone()),
+                             F::FailureClass(if hard { "hard" } else { "transient" }.into())]
+                    };
+                    if hard {
+                        return self.finish(rid, &path, "failed", &fields(head(&format!("child failed: {reason}"), 1000).to_string()));
+                    }
+                    if passes_done >= max_pass {
+                        return self.finish(rid, &path, "failed", &fields(head(&format!("{max_pass} pass(es) used: {reason}"), 1000).to_string()));
+                    }
+                    st.update_step(rid, &path, &fields(head(&reason, 1000).to_string()))?;
+                    continue;
+                }
+                st.update_step(rid, &path, &[F::Phase("check")])?;
+            }
+            let (ok, out) = match self.check(rid, run_dir, s, &path, n, abort) {
+                Ok(x) => x,
+                Err(Error::Containment(m)) => {
+                    let (_, _, out) = self.containment_failed(rid, &path, &m)?;
+                    passes_done = n;
+                    phase = String::new();
+                    let fb = if feedback.is_empty() { out.clone() } else { feedback.clone() };
+                    let fields = |reason: String| {
+                        vec![F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("fail"), F::FailureClass("transient".into()),
+                             F::Reason(reason), F::Feedback(fb.clone())]
+                    };
+                    if passes_done >= max_pass {
+                        return self.finish(rid, &path, "failed", &fields(head(&format!("{max_pass} pass(es) used: {out}"), 1000).to_string()));
+                    }
+                    st.update_step(rid, &path, &fields(out))?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            checks_done += 1;
+            if !ok && aborted() {
+                return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason("run aborted".into())]);
+            }
+            passes_done = n;
+            phase = String::new();
+            if ok {
+                return self.finish(rid, &path, "passed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("pass"),
+                                                           F::Feedback(String::new()), F::FailureClass(String::new()), F::Reason(String::new())]);
+            }
+            feedback = out.clone();
+            let reason = format!("check failed: {}", tail(pystrip(&out), 400));
+            let fields = |reason: String| {
+                vec![F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("fail"), F::FailureClass("check".into()),
+                     F::Reason(reason), F::Feedback(tail(&out, 6000).to_string())]
+            };
+            if passes_done >= max_pass {
+                return self.finish(rid, &path, "failed", &fields(head(&format!("{max_pass} pass(es) used: {reason}"), 1000).to_string()));
+            }
+            st.update_step(rid, &path, &fields(reason))?;
+        }
+        let row = st.step(rid, &path)?; // resumed with every pass already used
+        let fc = if row.failure_class.is_empty() { "check".to_string() } else { row.failure_class.clone() };
+        self.finish(rid, &path, "failed", &[F::FailureClass(fc), F::Reason(head(&format!("{max_pass} pass(es) used: {}", row.reason), 1000).to_string())])
+    }
+
+    // ------------------------------------------------------------------ for_each
+    fn run_for_each(&self, rid: &str, _mol: &Path, s: &Step, prefix: &str) -> R<()> {
+        let st = self.st();
+        let path = format!("{prefix}{}", s.id);
+        let fe = s.for_each.as_ref().unwrap();
+        let hard = |r: String| [F::FailureClass("hard".into()), F::Reason(r)];
+        let rejects = st.for_each_rejects(rid, &path)?;
+        if !rejects.is_empty() {
+            let drift: Vec<(i64, Vec<String>)> = rejects.iter().map(|(i, f)| (*i, serde_json::from_str::<Vec<String>>(f).unwrap_or_default())).collect();
+            return self.finish(rid, &path, "failed", &hard(format!("for_each: files referenced by items changed after validation: {}", drift_text(&drift))));
+        }
+        let items_path = pyfmt::path_str(&fe.items);
+        let raw = match std::fs::read(&fe.items) {
+            Ok(b) => b,
+            Err(e) => return self.finish(rid, &path, "failed", &hard(format!("for_each items unreadable: {}: {}", ag::py_oserror(&e), repr(&items_path)))),
+        };
+        let data: J = match std::str::from_utf8(&raw).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(t).map_err(|e| e.to_string())) {
+            Ok(d) => d,
+            Err(e) => return self.finish(rid, &path, "failed", &hard(format!("for_each items unreadable: {e}"))),
+        };
+        if fe.items_key.is_some() && !data.is_object() {
+            return self.finish(rid, &path, "failed", &hard(format!("for_each: {} is not a JSON object (items_key = {})", fe.items, repr(fe.items_key.as_deref().unwrap()))));
+        }
+        let items = match &fe.items_key {
+            Some(k) => data.get(k).cloned().unwrap_or(J::Null),
+            None => data,
+        };
+        let items: Vec<J> = match items {
+            J::Array(a) if !a.is_empty() => a,
+            J::Array(_) if fe.allow_empty => {
+                if let Some(v) = &fe.verify {
+                    let why = verify_reason(v, &sha256::hex(&raw));
+                    if !why.is_empty() {
+                        return self.finish(rid, &path, "failed", &hard(format!("for_each: batch.json changed after validation ({why}); nothing was started (re-run the batch check)")));
+                    }
+                }
+                st.event_j(rid, Some(&path), "for_each_empty", &json!({"items": items_path}))?;
+                self.say(&format!("{rid} {path}: for_each 0 item(s) of {} (allow_empty)", fe.flow));
+                return self.finish(rid, &path, "passed", &[F::Reason("for_each: no items (allow_empty)".into())]);
+            }
+            _ => return self.finish(rid, &path, "failed", &hard("for_each: no items".into())),
+        };
+        if items.len() as i64 > fe.max_items {
+            return self.finish(rid, &path, "failed", &hard(format!("for_each: {} items exceed max_items = {}; nothing was started (split the batch or raise max_items)", items.len(), fe.max_items)));
+        }
+        if let Some(c) = fe.count {
+            if items.len() as i64 != c {
+                return self.finish(rid, &path, "failed", &hard(format!("for_each: {} items but count = {c}", items.len())));
+            }
+        }
+        let mut item_vars: Vec<Vec<(String, String)>> = vec![];
+        for item in &items {
+            let mut v = vec![];
+            for (k, t) in &fe.item_vars {
+                match fill(t, item) {
+                    Ok(x) => v.push((k.clone(), x)),
+                    Err(e) => return self.finish(rid, &path, "failed", &hard(format!("for_each: {e}"))),
+                }
+            }
+            item_vars.push(v);
+        }
+        let sha = sha_of(&J::Array(items.clone()));
+        let saved = st.for_each_manifest(rid, &path)?;
+        let files: Vec<Vec<(String, String)>> = match saved {
+            None => {
+                if let Some(v) = &fe.verify {
+                    let why = verify_reason(v, &sha256::hex(&raw));
+                    if !why.is_empty() {
+                        return self.finish(rid, &path, "failed", &hard(format!("for_each: batch.json changed after validation ({why}); nothing was started (re-run the batch check)")));
+                    }
+                }
+                let mut ref_files = vec![];
+                for v in &item_vars {
+                    match ref_files_of(v) {
+                        Ok(x) => ref_files.push(x),
+                        Err(e) => return self.finish(rid, &path, "failed", &hard(format!("for_each: cannot hash a file referenced by an item ({e}); nothing was started"))),
+                    }
+                }
+                let manifest = json!({
+                    "items": items,
+                    "keys": items.iter().map(|x| J::String(sha_of(x))).collect::<Vec<_>>(),
+                    "files": ref_files.iter().map(|m| J::Object(m.iter().map(|(k, v)| (k.clone(), J::String(v.clone()))).collect())).collect::<Vec<_>>(),
+                });
+                st.save_for_each_manifest(rid, &path, &sha, &manifest)?;
+                ref_files
+            }
+            Some((saved_sha, manifest)) if saved_sha != sha => {
+                let m: J = serde_json::from_str(&manifest).unwrap_or(J::Null);
+                let old: Vec<String> = m.get("keys").and_then(|k| k.as_array()).map(|a| a.iter().map(pyfmt::json_str).collect()).unwrap_or_default();
+                let changed: Vec<i64> = (0..old.len().max(items.len()))
+                    .filter(|&i| i >= old.len() || i >= items.len() || old[i] != sha_of(&items[i]))
+                    .map(|i| i as i64)
+                    .collect();
+                return self.finish(rid, &path, "failed", &hard(format!(
+                    "for_each: {} changed since the batch started (items {} differ: {} item(s) then, {} now); not re-associating existing item runs with different items",
+                    fe.items, pyfmt::int_list_repr(&changed), old.len(), items.len())));
+            }
+            Some((_, manifest)) => {
+                let m: J = serde_json::from_str(&manifest).unwrap_or(J::Null);
+                match m.get("files").and_then(|f| f.as_array()).filter(|a| !a.is_empty()) {
+                    Some(a) => a.iter().map(|o| o.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), pyfmt::json_str(v))).collect()).unwrap_or_default()).collect(),
+                    None => items.iter().map(|_| vec![]).collect(),
+                }
+            }
+        };
+        let existing: HashMap<i64, crate::state::RunRow> = st.child_runs(rid, &path)?.into_iter().filter_map(|r| r.item_index.map(|i| (i, r))).collect();
+        let mut stray: Vec<i64> = existing.keys().copied().filter(|i| *i >= items.len() as i64).collect();
+        let bad: Vec<i64> = existing.iter().filter(|(i, r)| {
+            (**i as usize) < items.len() && serde_json::from_str::<J>(&r.vars).ok() != Some(vars_json(&item_vars[**i as usize]))
+        }).map(|(i, _)| *i).collect();
+        if !stray.is_empty() || !bad.is_empty() {
+            stray.extend(bad);
+            stray.sort();
+            return self.finish(rid, &path, "failed", &hard(format!("for_each: existing item runs do not match the items (index {}); not re-associating them", pyfmt::int_list_repr(&stray))));
+        }
+        let mut child_ids: Vec<String> = vec![];
+        let base = self.for_each_id_base(rid, &path)?;
+        for (i, _) in items.iter().enumerate() {
+            let ii = i as i64;
+            if let Some(e) = existing.get(&ii) {
+                if e.status != "creating" {
+                    child_ids.push(e.id.clone());
+                    continue;
+                }
+            }
+            let vars = &item_vars[i];
+            let mut cid = format!("{base}.{}", i + 1);
+            match self.start(&fe.flow, vars, Some(rid), Some(&path), Some(ii), Some(&cid)) {
+                Ok(c) => cid = c,
+                Err(e) => {
+                    st.event_j(rid, Some(&path), "item_start_failed", &json!({"index": i, "error": e.to_string()}))?;
+                    let row = st.run(&cid)?;
+                    if let Some(row) = &row {
+                        if !(row.parent.as_deref() == Some(rid) && row.parent_step.as_deref() == Some(path.as_str()) && row.item_index == Some(ii)) {
+                            return self.finish(rid, &path, "failed", &hard(format!("for_each: item run id {cid} already belongs to another run; not touching it")));
+                        }
+                    }
+                    if row.is_none() {
+                        let mol_c = pstr(&self.cfg.runs_root.join(&cid));
+                        if let Err(e2) = st.reserve_run(&cid, &fe.flow, &vars_json(vars), &mol_c, Some(rid), Some(&path), Some(ii)) {
+                            if let Error::Exists(m) = &e2 {
+                                return self.finish(rid, &path, "failed", &hard(format!("for_each: {m}")));
+                            }
+                            return Err(e2);
+                        }
+                    }
+                    st.set_run(&cid, "failed", &format!("start failed: {e}"))?;
+                }
+            }
+            child_ids.push(cid);
+        }
+        let status_of = |c: &str| -> R<String> { Ok(st.run(c)?.map(|r| r.status).unwrap_or_else(|| "failed".into())) };
+        let stop = AtomicBool::new(false);
+        if fe.on_item_fail == "stop" {
+            for c in &child_ids {
+                if status_of(c)? == "failed" {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut todo = vec![];
+        for c in &child_ids {
+            let x = status_of(c)?;
+            if x != "passed" && x != "failed" {
+                todo.push(c.clone());
+            }
+        }
+        let index: HashMap<&str, usize> = child_ids.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
+        let unstarted = |c: &str| -> R<bool> { Ok(!st.steps(c)?.iter().any(|x| is_done(&x.status))) };
+        let mut drift: Vec<(i64, Vec<String>)> = vec![];
+        for c in &todo {
+            if unstarted(c)? {
+                let i = index[c.as_str()];
+                let d = ref_drift(files.get(i).map(|v| v.as_slice()).unwrap_or(&[]));
+                if !d.is_empty() {
+                    drift.push((i as i64, d));
+                }
+            }
+        }
+        if !drift.is_empty() {
+            for (i, d) in &drift {
+                st.add_for_each_reject(rid, &path, *i, d)?;
+            }
+            drift.sort_by_key(|x| x.0);
+            return self.finish(rid, &path, "failed", &hard(format!("for_each: files referenced by items changed after validation: {}; nothing was started", drift_text(&drift))));
+        }
+        let drifted: Mutex<Vec<(i64, Vec<String>)>> = Mutex::new(vec![]);
+        self.say(&format!("{rid} {path}: for_each {} item(s) of {}, {} to run", child_ids.len(), fe.flow, todo.len()));
+        let run_item = |c: &str| -> R<()> {
+            if stop.load(Ordering::SeqCst) {
+                return st.set_run(c, "skipped", "an earlier item failed (on_item_fail = stop)");
+            }
+            if st.abort_requested(c)? {
+                return st.set_run(c, "aborted", "run aborted");
+            }
+            let i = index[c];
+            let d = if unstarted(c)? { ref_drift(files.get(i).map(|v| v.as_slice()).unwrap_or(&[])) } else { vec![] };
+            if !d.is_empty() {
+                drifted.lock().unwrap_or_else(|e| e.into_inner()).push((i as i64, d.clone()));
+                stop.store(true, Ordering::SeqCst);
+                st.tx(|| {
+                    st.add_for_each_reject(rid, &path, i as i64, &d)?;
+                    st.set_run(c, "failed", &format!("not run: referenced file(s) changed after validation: {}", list_repr(&d)))
+                })?;
+                st.event_j(rid, Some(&path), "item_files_changed", &json!({"index": i, "files": d}))?;
+                return Ok(());
+            }
+            self.child(c);
+            if fe.on_item_fail == "stop" && status_of(c)? != "passed" && !st.abort_requested(c)? {
+                stop.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        };
+        let next = AtomicUsize::new(0);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        let workers = (fe.parallel.max(1) as usize).min(todo.len());
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(c) = todo.get(k) else { break };
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_item(c)))
+                        .unwrap_or_else(|p| Err(Error::Other(panic_msg(&*p))));
+                    if let Err(e) = r {
+                        first_err.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+        let mut res = Map::new();
+        let mut failed: Vec<String> = vec![];
+        for c in &child_ids {
+            let x = status_of(c)?;
+            if x != "passed" {
+                failed.push(c.clone());
+            }
+            res.insert(c.clone(), J::String(x));
+        }
+        st.event_j(rid, Some(&path), "for_each_result", &J::Object(res))?;
+        let mut drifted = drifted.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !drifted.is_empty() {
+            drifted.sort_by_key(|x| x.0);
+            return self.finish(rid, &path, "failed", &hard(format!("for_each: files referenced by items changed after validation: {}; remaining items were not started", drift_text(&drifted))));
+        }
+        if st.abort_requested(rid)? {
+            return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+        }
+        if failed.is_empty() {
+            return self.finish(rid, &path, "passed", &[]);
+        }
+        let msg = format!("{}/{} item(s) failed: {}", failed.len(), child_ids.len(), list_repr(&failed));
+        if fe.on_item_fail == "continue" && failed.len() < child_ids.len() {
+            return self.finish(rid, &path, "soft_failed", &[F::Reason(msg)]);
+        }
+        self.finish(rid, &path, "failed", &hard(msg))
+    }
+
+    /// Item run ids are <base>.<n>: <rid> with one for_each in the flow, else namespaced by path.
+    fn for_each_id_base(&self, rid: &str, path: &str) -> R<String> {
+        fn count(steps: &[Step]) -> usize {
+            steps.iter().map(|s| s.for_each.is_some() as usize + count(&s.substeps)).sum()
+        }
+        let n = count(&self.snapshot_flow(rid)?.steps);
+        Ok(if n <= 1 { rid.to_string() } else { format!("{rid}.{}", path.replace('/', ".")) })
+    }
+
+    fn child(&self, cid: &str) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(cid))).unwrap_or_else(|p| Err(Error::Other(panic_msg(&*p))));
+        if let Err(e) = r {
+            let st = self.st();
+            let _ = st.event(cid, None, "engine_error", &format!("Traceback: {e}"));
+            let _ = st.set_run(cid, "failed", &format!("engine error: {e}"));
+        }
+    }
+}
+
+fn vars_json(v: &[(String, String)]) -> J {
+    J::Object(v.iter().map(|(k, x)| (k.clone(), J::String(x.clone()))).collect())
+}
+
+/// Stable identity of a JSON value (a for_each item or the whole item list).
+pub fn sha_of(v: &J) -> String {
+    sha256::hex(pyfmt::dumps_canonical(v).as_bytes())
+}
+
+fn file_sha(p: &str) -> Option<String> {
+    std::fs::read(p).ok().map(|b| sha256::hex(&b))
+}
+
+/// {path: sha256} of every item_vars value that is an existing absolute file path.
+fn ref_files_of(vars: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = vec![];
+    for (_, v) in vars {
+        if !v.trim().is_empty() && pyfmt::is_abs(v) && Path::new(v).is_file() {
+            let h = std::fs::read(v).map_err(|e| format!("{}: {}", ag::py_oserror(&e), repr(&pyfmt::path_str(v))))?;
+            let h = sha256::hex(&h);
+            if let Some(x) = out.iter_mut().find(|(k, _)| k == v) {
+                x.1 = h;
+            } else {
+                out.push((v.clone(), h));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn ref_drift(files: &[(String, String)]) -> Vec<String> {
+    files.iter().filter(|(f, h)| file_sha(f).as_deref() != Some(h.as_str())).map(|(f, _)| f.clone()).collect()
+}
+
+fn drift_text(drift: &[(i64, Vec<String>)]) -> String {
+    let mut d = drift.to_vec();
+    d.sort_by_key(|x| x.0);
+    let s: Vec<String> = d.iter().map(|(i, fs)| format!("item {i}: {}", fs.join(", "))).collect();
+    head(&s.join("; "), 600).to_string()
+}
+
+/// '' when the file at p holds the sha256 `want`, else why not.
+fn verify_reason(p: &str, want: &str) -> String {
+    let ps = pyfmt::path_str(p);
+    let got = match std::fs::read(p) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => return format!("validation stamp {ps} missing"),
+    };
+    match got.split_whitespace().next() {
+        Some(g) if g.to_lowercase() == want => String::new(),
+        _ => format!("{ps} does not hold the sha256 of the items file"),
+    }
+}
+
+/// {field} -> the item's field ({item} for a scalar item).
+fn fill(template: &str, item: &J) -> Result<String, String> {
+    let J::Object(m) = item else { return Ok(template.replace("{item}", &pyfmt::json_str(item))) };
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let mut chars = after.char_indices();
+        let ok_start = matches!(chars.next(), Some((_, c)) if c.is_ascii_alphabetic() || c == '_');
+        let end = if ok_start {
+            after.char_indices().find(|(_, c)| !(c.is_alphanumeric() || *c == '_')).map(|(j, _)| j).unwrap_or(after.len())
+        } else {
+            0
+        };
+        if ok_start && after[end..].starts_with('}') {
+            let k = &after[..end];
+            match m.get(k) {
+                Some(v) => out.push_str(&pyfmt::json_str(v)),
+                None => {
+                    let mut keys: Vec<&String> = m.keys().collect();
+                    keys.sort();
+                    return Err(format!("for_each item has no field {}: {}", repr(k), list_repr(&keys)));
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fill_items() {
+        let it = json!({"key": "a", "n": 2});
+        assert_eq!(fill("{key}-{n} {not a var} {", &it).unwrap(), "a-2 {not a var} {");
+        assert!(fill("{nope}", &it).unwrap_err().contains("for_each item has no field 'nope': ['key', 'n']"));
+        assert_eq!(fill("x{item}", &json!(5)).unwrap(), "x5");
+    }
+}

@@ -1,0 +1,41 @@
+# flowrun agents. Each [agents.<name>] needs a role prompt <name>.md next to this file.
+# [default] applies to every agent; [providers.<p>] applies to every agent run on provider <p>.
+# A per-agent key overrides [default]; model/effort fall back to the provider section.
+#
+#   provider      claude (default) | codex | copilot | command
+#   model, effort passed to the CLI (--model, --effort / -c model_reasoning_effort=... / --reasoning-effort)
+#   max_parallel  how many steps may run this agent at the same time (per runner)
+#   timeout_s     kills a stuck agent (its whole process tree)
+#   max_budget_usd  claude only: --max-budget-usd per call (0 = unset)
+
+[default]
+provider = "claude"
+max_parallel = 2
+timeout_s = 1800
+
+[providers.claude]
+model = "claude-sonnet-4-5"
+effort = "medium"
+# Extra CLI args for every claude agent. Deny rules hold even under --dangerously-skip-permissions.
+# Example: keep agents off one domain, both via WebFetch and direct HTTP clients in Bash:
+# args = ["--disallowedTools",
+#         "WebFetch(domain:example.com)", "WebFetch(domain:*.example.com)",
+#         "Bash(*curl*example.com*)", "Bash(*wget*example.com*)"]
+
+[providers.codex]
+# Switch with --provider codex, FLOW_PROVIDER=codex, or provider = "codex" in flowrun.toml.
+# model = "gpt-5.4"
+# effort = "high"
+
+[providers.copilot]
+# Switch with --provider copilot, FLOW_PROVIDER=copilot, or provider = "copilot" in flowrun.toml.
+# model = "gemini-4-neon"
+# effort = "high"
+# args = ["--deny-url=example.com", "--deny-url=https://*.example.com"]
+
+[agents.writer]
+max_parallel = 3
+
+[agents.reviewer]
+max_parallel = 2
+timeout_s = 900

@@ -1,0 +1,1636 @@
+"""Black-box conformance suite for the flowrun CLI.
+
+Runs flowrun through the CLI only. Default: this repo's target/release/flowrun[.exe] (build it first);
+set FLOWRUN_CMD (a JSON argv list) to test another build.
+
+  python -X utf8 -I conformance/test_cli.py [-v] [-k pattern]
+
+The suite only talks to the implementation through:
+  * the CLI (subprocess): exit codes, stdout/stderr text (decoded as UTF-8)
+  * files a run produces: <runs root>/<run id>/{flow.toml, vars.json, flow_status.json},
+    <runs root>/runner-logs/<run id>.runner.log, and files written by steps
+  * the fake agent's call log (conformance/fake_agent.py)
+It never opens flow-runs/flowrun.db (no SQLite schema contract).
+
+Output contracts relied on :
+  start        prints a line "run <run id>  dir <run dir>"; --detach also prints "detached pid <N>"
+  status <id>  first line: "<id>  <flow>  <status>  <reason>"; one line per step:
+               "  <path> <status> [attempts=N] <reason>"; one per for_each item:
+               "  item <n>: <child id>  <status>  <reason>"
+  status       one line per top-level run: "<id> <status> <date> <time>  <reason>"
+  events <id>  one line per event: "<HH:MM:SS> <path or -> <kind> <detail>"; kinds used: created,
+               attempt, passed, failed, finished
+  flow_status.json  {"run", "status", "reason", "steps": [{"path", "status", "attempts",
+               "check_attempts", "failure_class", "reason"}]} written when a runner finishes
+  exit codes   0 passed, 1 failed, 2 flow/provider/usage error, 3 aborted without --force,
+               4 run busy
+Every test uses FLOW_PROVIDER=command + FLOW_AGENT_COMMAND (absolute fake agent) and its own temp
+FLOW_HOME / FLOW_RUNS_ROOT. The real claude/copilot CLIs are never started.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+PY = Path(sys.executable).as_posix()
+FAKE = (HERE / "fake_agent.py").as_posix()
+
+
+def find_bash() -> str | None:
+    """git-bash on Windows (not the WSL System32 bash.exe), else bash on PATH."""
+    if os.name == "nt":
+        for c in (os.environ.get("FLOW_TEST_BASH"), r"C:\Program Files\Git\bin\bash.exe",
+                  r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if c and Path(c).is_file():
+                return c
+        w = shutil.which("bash")
+        return w if w and "system32" not in w.lower() else None
+    return shutil.which("bash")
+
+
+BASH = find_bash()
+
+
+def flowrun_cmd() -> list[str]:
+    raw = os.environ.get("FLOWRUN_CMD")
+    if raw:
+        cmd = json.loads(raw)
+        assert isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd), "FLOWRUN_CMD: JSON argv list"
+        return cmd
+    return [(ROOT / "target" / "release" / ("flowrun.exe" if os.name == "nt" else "flowrun")).as_posix()]
+
+
+CMD = flowrun_cmd()
+
+AGENTS_TOML = """\
+[default]
+provider = "command"
+max_parallel = 3
+timeout_s = 60
+
+[agents.worker]
+
+[agents.checker]
+
+[agents.solo]
+max_parallel = 1
+"""
+
+STATUSES = ("pending", "running", "passed", "soft_failed", "failed", "skipped", "aborted", "creating")
+UNI = "Grüße – 日本語 🚀"
+
+
+def norm(p) -> str:
+    """Comparable form of a path (case, separators, trailing slash)."""
+    return os.path.normcase(os.path.normpath(str(p))).rstrip("\\/")
+
+
+def kill_tree(pid: int) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    else:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+class Base(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="flowconf-", dir=os.environ.get("TMPDIR"))).resolve()
+        self.flows = self.home / "flows"
+        self.agents = self.home / "agents"
+        self.runs = self.home / "flow-runs"
+        self.scripts = self.home / "scripts"
+        for d in (self.flows, self.agents, self.scripts):
+            d.mkdir()
+        (self.agents / "agents.toml").write_text(AGENTS_TOML, encoding="utf-8")
+        for a in ("worker", "checker", "solo"):
+            (self.agents / f"{a}.md").write_text(f"# {a}\nROLE-MARKER-{a} role text.\n", encoding="utf-8")
+        self.script_file = self.home / "fake_script.json"
+        self.log = self.home / "fake_calls.jsonl"
+        self.plan({})
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("FLOW_", "FAKE_")) and k not in ("RUN_DIR", "RUN_JSON", "PY")}
+        self.env.update({
+            "FLOW_HOME": str(self.home), "FLOW_FLOWS_DIR": str(self.flows),
+            "FLOW_AGENTS_DIR": str(self.agents), "FLOW_RUNS_ROOT": str(self.runs),
+            "FLOW_PROVIDER": "command",
+            "FLOW_AGENT_COMMAND": json.dumps([PY, "-X", "utf8", "-I", FAKE]),
+            "FAKE_SCRIPT": str(self.script_file), "FAKE_LOG": str(self.log),
+            "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+        })
+        self._pids: list[int] = []
+
+    def tearDown(self):
+        for pid in self._pids:
+            kill_tree(pid)
+        for _ in range(20):
+            shutil.rmtree(self.home, ignore_errors=True)
+            if not self.home.exists():
+                break
+            time.sleep(0.25)
+
+    # ---------------------------------------------------------------- helpers
+    def cli(self, *args, env=None, timeout=90) -> subprocess.CompletedProcess:
+        e = dict(self.env)
+        if env:
+            for k, v in env.items():
+                if v is None:
+                    e.pop(k, None)
+                else:
+                    e[k] = v
+        p = subprocess.run([*CMD, *args], cwd=self.home, env=e, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        p.stdout = p.stdout.decode("utf-8", "replace")
+        p.stderr = p.stderr.decode("utf-8", "replace")
+        p.out = p.stdout + p.stderr
+        return p
+
+    def flow(self, name: str, text: str) -> None:
+        (self.flows / f"{name}.toml").write_text(textwrap.dedent(text), encoding="utf-8")
+
+    def pyscript(self, name: str, body: str) -> str:
+        p = self.scripts / f"{name}.py"
+        p.write_text(textwrap.dedent(body), encoding="utf-8")
+        return p.as_posix()
+
+    def plan(self, d: dict) -> None:
+        self.script_file.write_text(json.dumps(d), encoding="utf-8")
+
+    def calls(self, step: str | None = None) -> list[dict]:
+        if not self.log.exists():
+            return []
+        out = [json.loads(l) for l in self.log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        return [c for c in out if step is None or c["step"] == step]
+
+    def start(self, name: str, rid: str, *extra, expect: int | None = 0, **kw) -> subprocess.CompletedProcess:
+        p = self.cli("start", name, "--run-id", rid, *extra, **kw)
+        if expect is not None:
+            self.assertEqual(p.returncode, expect, p.out)
+        return p
+
+    def final(self, rid: str) -> dict:
+        p = self.runs / rid / "flow_status.json"
+        self.assertTrue(p.exists(), f"{p} missing")
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["by"] = {s["path"]: s for s in d["steps"]}
+        return d
+
+    def status(self, rid: str) -> tuple[str | None, dict]:
+        """(run status, {step path: (status, attempts)}) parsed from `status <rid>`."""
+        p = self.cli("status", rid)
+        lines = p.stdout.splitlines()
+        run_status = None
+        steps: dict = {}
+        if lines:
+            toks = lines[0].split()
+            run_status = next((t for t in toks[1:] if t in STATUSES), None)
+        for l in lines[1:]:
+            t = l.split()
+            if len(t) >= 2 and t[1] in STATUSES and not l.strip().startswith("item "):
+                att = next((int(x.split("=")[1]) for x in t[2:] if re.fullmatch(r"attempts=\d+", x)), 0)
+                steps[t[0]] = (t[1], att)
+        return run_status, steps
+
+    def wait_for(self, fn, timeout=30.0, what="condition"):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            v = fn()
+            if v:
+                return v
+            time.sleep(0.2)
+        self.fail(f"timed out waiting for {what}")
+
+    def detached_pid(self, p) -> int:
+        m = re.search(r"detached pid (\d+)", p.stdout)
+        self.assertIsNotNone(m, p.out)
+        pid = int(m.group(1))
+        self._pids.append(pid)
+        return pid
+
+    def wait_run(self, rid: str, want=("passed", "failed", "aborted"), timeout=40.0) -> str:
+        return self.wait_for(lambda: (s := self.status(rid)[0]) in want and s, timeout, f"{rid} in {want}")
+
+
+AGENT = 'agent = "worker"'
+
+
+# ===================================================================== show / loader
+class Show(Base):
+    def test_show_prints_expanded_graph_with_vars(self):
+        chk = self.pyscript("ok", "import sys; sys.exit(0)")
+        noop = self.pyscript("noop", "pass")
+        self.flow("g", f"""
+            flow = "g"
+            description = "Greets {{{{who}}}} at {{{{slot}}}}"
+            [vars]
+            who = "world"
+            [vars.slot]
+            required = true
+            pattern = "^\\\\d{{4}}$"
+            [[steps]]
+            id = "plan-it"
+            {AGENT}
+            [[steps]]
+            id = "build"
+            after = ["plan-it"]
+            [steps.run]
+            command = ["{noop}", "{{{{who}}}}"]
+            [[steps]]
+            id = "loop"
+            after = ["build"]
+            [steps.check]
+            command = ["{chk}"]
+            max_attempts = 2
+            [[steps.substeps]]
+            id = "inner-write"
+            {AGENT}
+        """)
+        p = self.cli("show", "g", "--var", "who=Ada", "--var", "slot=1234")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertIn("Greets Ada at 1234", p.stdout)
+        lines = p.stdout.splitlines()
+        idx = {sid: next(i for i, l in enumerate(lines) if l.strip().startswith(sid)) for sid in
+               ("plan-it", "build", "loop", "inner-write")}
+        self.assertLess(idx["loop"], idx["inner-write"])
+        ind = lambda l: len(l) - len(l.lstrip())
+        self.assertGreater(ind(lines[idx["inner-write"]]), ind(lines[idx["loop"]]), "children are indented")
+        self.assertIn("plan-it", lines[idx["build"]].split(":", 1)[1], "needs are shown on the step line")
+        self.assertFalse((self.runs / "flowrun.db").exists(), "show must not create run state")
+        self.assertFalse(any(self.runs.glob("*")) if self.runs.exists() else False)
+
+    def test_var_validation(self):
+        self.flow("v", f"""
+            flow = "v"
+            [vars.slot]
+            required = true
+            pattern = "^\\\\d{{4}}$"
+            [[steps]]
+            id = "a"
+            title = "{{{{slot}}}}"
+            {AGENT}
+        """)
+        self.assertEqual(self.cli("show", "v", "--var", "slot=2024").returncode, 0)
+        p = self.cli("show", "v")
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("slot", p.out)
+        p = self.cli("show", "v", "--var", "slot=12345")
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("slot", p.out)
+        p = self.cli("show", "v", "--var", "slot=2024", "--var", "bogus=1")
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("bogus", p.out)
+        p = self.cli("show", "v", "--var", "noequals")
+        self.assertNotEqual(p.returncode, 0, p.out)
+
+    def test_strict_loader_errors(self):
+        noop = self.pyscript("noop", "pass")
+        chk = self.pyscript("ok", "import sys; sys.exit(0)")
+        cases = {
+            "unknown-key": ("need", f"""
+                [[steps]]
+                id = "a"
+                {AGENT}
+                [[steps]]
+                id = "b"
+                need = ["a"]
+                {AGENT}
+            """),
+            "unknown-need": ("ghost", f"""
+                [[steps]]
+                id = "a"
+                after = ["ghost"]
+                {AGENT}
+            """),
+            "cycle": ("cycle", f"""
+                [[steps]]
+                id = "a"
+                after = ["b"]
+                {AGENT}
+                [[steps]]
+                id = "b"
+                after = ["a"]
+                {AGENT}
+            """),
+            "unknown-agent": ("nobody", """
+                [[steps]]
+                id = "a"
+                agent = "nobody"
+            """),
+            "leftover-placeholder": ("nope", f"""
+                [[steps]]
+                id = "a"
+                prompt = "uses {{{{nope}}}}"
+                {AGENT}
+            """),
+            "group-with-run": ("group", f"""
+                [[steps]]
+                id = "body"
+                kind = "group"
+                [steps.run]
+                command = ["{noop}"]
+            """),
+            "for-each-without-flow": ("flow", """
+                [[steps]]
+                id = "d"
+                [steps.for_each]
+                items = "x.json"
+            """),
+            "for-each-in-loop": ("for_each", f"""
+                [[steps]]
+                id = "loop"
+                [steps.check]
+                command = ["{chk}"]
+            [[steps.substeps]]
+                id = "d"
+                [steps.substeps.for_each]
+                flow = "x"
+                items = "x.json"
+            """),
+            "loop-without-check": ("check", f"""
+                [[steps]]
+                id = "loop"
+                [[steps.substeps]]
+                id = "c"
+                {AGENT}
+            """),
+            "check-and-retry": ("retry", f"""
+                [[steps]]
+                id = "a"
+                {AGENT}
+                [steps.retry]
+                max_attempts = 2
+                [steps.check]
+                command = ["{chk}"]            """),
+            "agent-without-target": ("agent", """
+                [[steps]]
+                id = "a"
+            """),
+            "bad-step-id": ("Bad_Id", f"""
+                [[steps]]
+                id = "Bad_Id"
+                {AGENT}
+            """),
+            "duplicate-id": ("a", f"""
+                [[steps]]
+                id = "a"
+                {AGENT}
+                [[steps]]
+                id = "a"
+                {AGENT}
+            """),
+            "no-steps": ("steps", 'flow = "x"\n'),
+        }
+        for name, (needle, body) in cases.items():
+            with self.subTest(name):
+                self.flow("bad", body)
+                p = self.cli("show", "bad")
+                self.assertEqual(p.returncode, 2, f"{name}: {p.out}")
+                self.assertIn(needle.lower(), p.stderr.lower(), f"{name}: {p.out}")
+                p = self.cli("start", "bad", "--run-id", f"bad-{name}")
+                self.assertEqual(p.returncode, 2, f"{name}: {p.out}")
+                self.assertFalse((self.runs / f"bad-{name}").exists(), "a rejected flow creates no run")
+        p = self.cli("show", "does-not-exist")
+        self.assertEqual(p.returncode, 2, p.out)
+
+    def test_version_flag(self):
+        # Must work even when flowrun.toml is invalid and create no run state.
+        (self.home / "flowrun.toml").write_text("= broken\n", encoding="utf-8")
+        p = self.cli("--version")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(p.stderr, "")
+        line = p.stdout.strip()
+        self.assertRegex(line, r"^flowrun \d+\.\d+\.\d+", p.out)
+        if not os.environ.get("FLOWRUN_CMD"):
+            m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertIsNotNone(m)
+            self.assertEqual(line, f"flowrun {m.group(1)}")
+        pv = self.cli("-V")
+        self.assertEqual(pv.returncode, 0, pv.out)
+        self.assertEqual(pv.stderr, "")
+        self.assertEqual(pv.stdout, p.stdout)
+        self.assertFalse((self.runs / "flowrun.db").exists(), "--version must not create run state")
+
+
+# ===================================================================== start
+class Start(Base):
+    def simple(self, name="s"):
+        self.flow(name, f"""
+            flow = "{name}"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+
+    def test_foreground_pass_snapshots_and_status(self):
+        self.simple()
+        p = self.start("s", "r1")
+        self.assertRegex(p.stdout, r"run r1\b")
+        d = self.final("r1")
+        self.assertEqual((d["run"], d["status"]), ("r1", "passed"))
+        self.assertEqual(d["by"]["a"]["status"], "passed")
+        self.assertEqual(d["by"]["a"]["attempts"], 1)
+        self.assertTrue((self.runs / "r1" / "flow.toml").exists())
+        self.assertTrue((self.runs / "r1" / "vars.json").exists())
+        self.assertEqual(self.status("r1"), ("passed", {"a": ("passed", 1)}))
+        self.assertEqual(len(self.calls("a")), 1)
+
+    def test_generated_run_id(self):
+        self.simple()
+        p = self.cli("start", "s")
+        self.assertEqual(p.returncode, 0, p.out)
+        rid = re.search(r"run (\S+)", p.stdout).group(1)
+        self.assertTrue(rid.startswith("s"), rid)
+        self.assertEqual(self.final(rid)["status"], "passed")
+
+    def test_failed_run_exits_1(self):
+        self.simple()
+        self.plan({"a": {"outcome": "fail broken"}})
+        self.start("s", "r1", expect=1)
+        d = self.final("r1")
+        self.assertEqual(d["status"], "failed")
+        self.assertEqual(d["by"]["a"]["status"], "failed")
+
+    def test_detach(self):
+        self.simple()
+        self.plan({"a": {"sleep": 1}})
+        t0 = time.time()
+        p = self.start("s", "det", "--detach")
+        self.assertLess(time.time() - t0, 10)
+        self.detached_pid(p)
+        self.assertEqual(self.wait_run("det"), "passed")
+        self.assertEqual(self.final("det")["status"], "passed")
+        self.assertTrue((self.runs / "runner-logs" / "det.runner.log").exists())
+
+    def test_duplicate_and_case_insensitive_run_id_refused(self):
+        self.simple()
+        self.start("s", "Demo")
+        p = self.start("s", "Demo", expect=2)
+        p = self.start("s", "demo", expect=2)
+        self.assertEqual(len(self.calls()), 1, "a refused start runs nothing")
+        self.assertEqual(self.status("Demo")[0], "passed")
+
+    def test_invalid_run_id_refused(self):
+        self.simple()
+        for bad in ("a/b", "..", "../escape", "x\\y"):
+            with self.subTest(bad):
+                p = self.cli("start", "s", "--run-id", bad)
+                self.assertEqual(p.returncode, 2, f"{bad!r}: {p.out}")
+        self.assertFalse((self.home / "escape").exists(), "run dir escaped the runs root")
+        self.assertEqual(self.calls(), [])
+
+    def test_unknown_flow_exit_2(self):
+        p = self.cli("start", "missing", "--run-id", "x")
+        self.assertEqual(p.returncode, 2, p.out)
+
+
+# ===================================================================== DAG
+class Dag(Base):
+    def test_needs_order_and_parallelism(self):
+        self.flow("d", f"""
+            flow = "d"
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            {AGENT}
+            [[steps]]
+            id = "c"
+            after = ["a"]
+            {AGENT}
+            [[steps]]
+            id = "d"
+            after = ["b", "c"]
+            {AGENT}
+        """)
+        # b and c must be running at the same time, else the barrier fails them (hard).
+        self.plan({"b": {"barrier": "bc", "parties": 2, "barrier_timeout": 15},
+                   "c": {"barrier": "bc", "parties": 2, "barrier_timeout": 15}})
+        self.start("d", "r")
+        order = [c["step"] for c in self.calls()]
+        self.assertEqual(order[0], "a")
+        self.assertEqual(order[-1], "d")
+        self.assertEqual(sorted(order[1:3]), ["b", "c"])
+        self.assertEqual({s: x["status"] for s, x in self.final("r")["by"].items()},
+                         dict.fromkeys("abcd", "passed"))
+
+    def test_failed_need_skips_dependents(self):
+        self.flow("d", f"""
+            flow = "d"
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            {AGENT}
+            [[steps]]
+            id = "free"
+            {AGENT}
+        """)
+        self.plan({"a": {"outcome": "fail nope"}})
+        self.start("d", "r", expect=1)
+        by = self.final("r")["by"]
+        self.assertEqual((by["a"]["status"], by["b"]["status"], by["free"]["status"]), ("failed", "skipped", "passed"))
+        self.assertEqual(self.calls("b"), [])
+
+
+# ===================================================================== agent steps
+class AgentSteps(Base):
+    def one(self, extra=""):
+        self.flow("a", f"""
+            flow = "a"
+            [[steps]]
+            id = "s"
+            {AGENT}
+            {extra}
+        """)
+
+    def test_transient_fail_is_retried(self):
+        self.one("[steps.retry]\nmax_attempts = 3")
+        self.plan({"s": [{"outcome": "retry flaky"}, {"outcome": "pass"}]})
+        self.start("a", "r")
+        self.assertEqual(self.final("r")["by"]["s"]["attempts"], 2)
+        self.assertEqual(len(self.calls("s")), 2)
+
+    def test_hard_fail_is_not_retried(self):
+        self.one("[steps.retry]\nmax_attempts = 3")
+        self.plan({"s": {"outcome": "fail bad-input-xyz"}})
+        self.start("a", "r", expect=1)
+        s = self.final("r")["by"]["s"]
+        self.assertEqual((s["status"], s["attempts"], s["failure_class"]), ("failed", 1, "hard"))
+        self.assertIn("bad-input-xyz", s["reason"])
+        self.assertEqual(len(self.calls("s")), 1)
+
+    def test_native_outcome_command(self):
+        """`"$FLOWRUN" done ...` (no Python) records the step outcome like "$PY" "$FLOW_DONE"."""
+        self.one("[steps.retry]\nmax_attempts = 3")
+        self.plan({"s": {"outcome": "pass", "via": "flowrun"}})
+        self.start("a", "r1")
+        self.assertEqual(self.final("r1")["by"]["s"]["status"], "passed")
+        e = self.calls("s")[0]["env"]
+        self.assertTrue(Path(e["FLOWRUN"]).is_file(), e["FLOWRUN"])
+        self.assertNotIn("\\", e["FLOWRUN"])
+        self.plan({"s": {"outcome": "fail native-xyz", "via": "flowrun"}})
+        self.start("a", "r2", expect=1)
+        s = self.final("r2")["by"]["s"]
+        self.assertEqual((s["status"], s["attempts"], s["failure_class"]), ("failed", 1, "hard"))
+        self.assertIn("native-xyz", s["reason"])
+
+    @unittest.skipUnless(BASH, "no git-bash / bash found")
+    def test_native_outcome_command_through_bash(self):
+        self.one("[steps.retry]\nmax_attempts = 3")
+        self.plan({"s": [{"outcome": "retry blip", "via": "flowrun-bash"},
+                         {"outcome": "pass", "via": "flowrun-bash"}]})
+        self.start("a", "r", env={"FAKE_BASH": BASH})
+        s = self.final("r")["by"]["s"]
+        self.assertEqual((s["status"], s["attempts"]), ("passed", 2))
+        self.plan({"s": {"outcome": "fail bash-xyz", "via": "flowrun-bash"}})
+        self.start("a", "r2", expect=1, env={"FAKE_BASH": BASH})
+        s = self.final("r2")["by"]["s"]
+        self.assertEqual((s["status"], s["failure_class"]), ("failed", "hard"))
+        self.assertIn("bash-xyz", s["reason"])
+
+    def test_retries_exhausted_fail(self):
+        self.one("[steps.retry]\nmax_attempts = 2")
+        self.plan({"s": {"outcome": "retry again"}})
+        self.start("a", "r", expect=1)
+        s = self.final("r")["by"]["s"]
+        self.assertEqual((s["status"], s["attempts"]), ("failed", 2))
+
+    def test_no_outcome_recorded_is_a_failure(self):
+        self.one()
+        self.plan({"s": {"outcome": "none"}})
+        self.start("a", "r", expect=1)
+        self.assertEqual(self.final("r")["by"]["s"]["status"], "failed")
+
+    def test_pass_with_nonzero_exit_is_not_a_pass(self):
+        self.one()
+        self.plan({"s": {"outcome": "pass", "exit": 5}})
+        self.start("a", "r", expect=1)
+        self.assertEqual(self.final("r")["by"]["s"]["status"], "failed")
+
+    def test_timeout_kills_and_retries(self):
+        self.one('timeout = "1s"\n[steps.retry]\nmax_attempts = 2')
+        self.plan({"s": [{"sleep": 20}, {"outcome": "pass"}]})
+        t0 = time.time()
+        self.start("a", "r")
+        self.assertLess(time.time() - t0, 15, "the timed-out agent must be killed")
+        self.assertEqual(self.final("r")["by"]["s"]["attempts"], 2)
+
+    def test_timeout_without_retry_fails(self):
+        self.one('timeout = "1s"')
+        self.plan({"s": {"sleep": 20}})
+        t0 = time.time()
+        self.start("a", "r", expect=1)
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(self.final("r")["by"]["s"]["status"], "failed")
+
+    def test_prompt_contains_role_and_step_text(self):
+        self.one('title = "Title-T1"\nprompt = "Do-the-thing-D1"')
+        self.start("a", "r")
+        pr = self.calls("s")[0]["prompt"]
+        for s in ("ROLE-MARKER-worker", "Title-T1", "Do-the-thing-D1"):
+            self.assertIn(s, pr)
+
+
+# ===================================================================== exec steps
+class ExecSteps(Base):
+    def counter_script(self, codes: list[int]) -> str:
+        return self.pyscript("codes", f"""
+            import sys
+            from pathlib import Path
+            p = Path(sys.argv[1])
+            n = int(p.read_text()) if p.exists() else 0
+            p.write_text(str(n + 1))
+            codes = {codes!r}
+            print("exec-out-" + str(n + 1))
+            sys.exit(codes[min(n, len(codes) - 1)])
+        """)
+
+    def exec_flow(self, script, extra=""):
+        self.flow("e", f"""
+            flow = "e"
+            [[steps]]
+            id = "x"
+            [steps.run]
+            command = ["{script}", "{{{{run_dir}}}}/count.txt"]
+            {extra}
+        """)
+
+    def count(self, rid):
+        return int((self.runs / rid / "count.txt").read_text())
+
+    def test_exit_0_passes(self):
+        self.exec_flow(self.counter_script([0]))
+        self.start("e", "r")
+        self.assertEqual(self.final("r")["by"]["x"]["status"], "passed")
+        self.assertEqual(self.calls(), [], "exec steps use no agent")
+
+    def test_exit_75_is_transient(self):
+        self.exec_flow(self.counter_script([75, 0]), "[steps.retry]\nmax_attempts = 2")
+        self.start("e", "r")
+        self.assertEqual((self.final("r")["by"]["x"]["attempts"], self.count("r")), (2, 2))
+
+    def test_other_exit_is_hard(self):
+        self.exec_flow(self.counter_script([3, 0]), "[steps.retry]\nmax_attempts = 3")
+        self.start("e", "r", expect=1)
+        s = self.final("r")["by"]["x"]
+        self.assertEqual((s["status"], s["failure_class"], self.count("r")), ("failed", "hard", 1))
+
+    def test_custom_retry_codes(self):
+        self.exec_flow(self.counter_script([9, 0]), "retry_codes = [9]\n[steps.retry]\nmax_attempts = 2")
+        self.start("e", "r")
+        self.assertEqual(self.count("r"), 2)
+
+    def test_exec_timeout(self):
+        slow = self.pyscript("slow", "import time; time.sleep(20)")
+        self.flow("e", f"""
+            flow = "e"
+            [[steps]]
+            id = "x"
+            [steps.run]
+            command = ["{slow}"]
+            timeout = "1s"
+        """)
+        t0 = time.time()
+        self.start("e", "r", expect=1)
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(self.final("r")["by"]["x"]["status"], "failed")
+
+
+# ===================================================================== checks / retry
+class Checks(Base):
+    def test_check_decides_and_feeds_back(self):
+        chk = self.pyscript("chk", """
+            import os, sys
+            it = os.environ["FLOW_ITERATION"]
+            run_dir = os.environ["FLOW_RUN_DIR"]
+            open(os.path.join(run_dir, "check-iterations.txt"), "a").write(it + "\\n")
+            if it == "1":
+                print("FIX-THIS-123 please"); sys.exit(1)
+            print("ok"); sys.exit(0)
+        """)
+        self.flow("c", f"""
+            flow = "c"
+            [[steps]]
+            id = "s"
+            {AGENT}
+            [steps.check]
+            command = ["{chk}"]
+            max_attempts = 3
+            timeout = "30s"        """)
+        self.start("c", "r")
+        s = self.final("r")["by"]["s"]
+        self.assertEqual((s["status"], s["attempts"], s["check_attempts"]), ("passed", 2, 2))
+        c = self.calls("s")
+        self.assertEqual(len(c), 2)
+        self.assertNotIn("FIX-THIS-123", c[0]["prompt"])
+        self.assertIn("FIX-THIS-123", c[1]["prompt"], "check output is the next attempt's feedback")
+        self.assertEqual((self.runs / "r" / "check-iterations.txt").read_text().split(), ["1", "2"])
+
+    def test_check_exhausted_fails(self):
+        chk = self.pyscript("no", "print('never-good'); raise SystemExit(1)")
+        self.flow("c", f"""
+            flow = "c"
+            [[steps]]
+            id = "s"
+            {AGENT}
+            [steps.check]
+            command = ["{chk}"]
+            max_attempts = 2        """)
+        self.start("c", "r", expect=1)
+        s = self.final("r")["by"]["s"]
+        self.assertEqual((s["status"], s["attempts"], s["check_attempts"]), ("failed", 2, 2))
+        self.assertIn("never-good", s["reason"])
+
+    def test_relative_check_path_resolves_against_home(self):
+        (self.home / "checks").mkdir()
+        (self.home / "checks" / "ok.py").write_text("import sys; sys.exit(0)", encoding="utf-8")
+        noop = self.pyscript("noop", "pass")
+        self.flow("c", f"""
+            flow = "c"
+            [[steps]]
+            id = "s"
+            [steps.run]
+            command = ["{noop}"]
+            [steps.check]
+            command = ["checks/ok.py"]        """)
+        self.start("c", "r")
+        self.assertEqual(self.final("r")["by"]["s"]["check_attempts"], 1)
+
+    def test_soft_fail_counts_as_done(self):
+        self.flow("sf", f"""
+            flow = "sf"
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [steps.retry]
+            max_attempts = 2
+            on_fail = "continue"
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            {AGENT}
+        """)
+        self.plan({"a": {"outcome": "retry x"}})
+        self.start("sf", "r")
+        by = self.final("r")["by"]
+        self.assertEqual((by["a"]["status"], by["a"]["attempts"], by["b"]["status"]), ("soft_failed", 2, "passed"))
+        self.assertEqual(self.final("r")["status"], "passed")
+
+
+# ===================================================================== loops
+class Loops(Base):
+    def loop_flow(self, chk, max_attempts=3):
+        app = self.pyscript("app", """
+            import os
+            open(os.path.join(os.environ["RUN_DIR"], "passes.txt"), "a").write("x\\n")
+        """)
+        self.flow("l", f"""
+            flow = "l"
+            [[steps]]
+            id = "loop"
+            [steps.check]
+            command = ["{chk}"]
+            max_attempts = {max_attempts}
+            [[steps.substeps]]
+            id = "write"
+            {AGENT}
+            [[steps.substeps]]
+            id = "count"
+            after = ["write"]
+            [steps.substeps.run]
+            command = ["{app}"]
+        """)
+
+    def test_children_rerun_each_pass_with_feedback(self):
+        chk = self.pyscript("chk", """
+            import os, sys
+            if os.environ["FLOW_ITERATION"] == "1":
+                print("LOOP-FEEDBACK-42"); sys.exit(1)
+        """)
+        self.loop_flow(chk)
+        self.start("l", "r")
+        by = self.final("r")["by"]
+        self.assertEqual((by["loop"]["status"], by["loop"]["attempts"]), ("passed", 2))
+        self.assertEqual(by["loop/write"]["status"], "passed")
+        c = self.calls("loop/write")
+        self.assertEqual(len(c), 2)
+        self.assertIn("LOOP-FEEDBACK-42", c[1]["prompt"])
+        self.assertEqual(len((self.runs / "r" / "passes.txt").read_text().split()), 2)
+
+    def test_max_passes(self):
+        chk = self.pyscript("chk", "print('still-wrong'); raise SystemExit(1)")
+        self.loop_flow(chk, max_attempts=2)
+        self.start("l", "r", expect=1)
+        by = self.final("r")["by"]
+        self.assertEqual((by["loop"]["status"], by["loop"]["attempts"]), ("failed", 2))
+        self.assertEqual(len(self.calls("loop/write")), 2)
+
+    def test_child_hard_failure_ends_loop(self):
+        chk = self.pyscript("chk", "raise SystemExit(1)")
+        self.loop_flow(chk, max_attempts=3)
+        self.plan({"write": {"outcome": "fail broken"}})
+        self.start("l", "r", expect=1)
+        self.assertEqual(self.final("r")["by"]["loop"]["status"], "failed")
+        self.assertEqual(len(self.calls("loop/write")), 1)
+
+
+# ===================================================================== groups
+class Groups(Base):
+    def group_flow(self):
+        mark = self.pyscript("mark", """
+            import os, sys
+            open(os.path.join(os.environ["RUN_DIR"], "cleanup.txt"), "a").write("ran\\n")
+        """)
+        self.flow("sc", f"""
+            flow = "sc"
+            [[steps]]
+            id = "s"
+            after = ["second"]
+            kind = "group"
+            [[steps]]
+            id = "first"
+            agent = "worker"
+            group = "s"
+            on_fail = "stop_group"
+            [[steps]]
+            id = "second"
+            after = ["first"]
+            agent = "worker"
+            group = "s"
+            [[steps]]
+            id = "report"
+            after = ["s"]
+            cleanup = "s"
+            [steps.run]
+            command = ["{mark}"]
+        """)
+
+    def test_group_passes_and_cleanup_runs(self):
+        self.group_flow()
+        self.start("sc", "r")
+        by = self.final("r")["by"]
+        self.assertEqual({k: v["status"] for k, v in by.items()}, dict.fromkeys(["s", "first", "second", "report"], "passed"))
+        self.assertEqual((self.runs / "r" / "cleanup.txt").read_text().split(), ["ran"])
+
+    def test_stop_group_skips_members_and_cleanup_still_runs(self):
+        self.group_flow()
+        self.plan({"first": {"outcome": "fail bad"}})
+        self.start("sc", "r", expect=1)
+        by = self.final("r")["by"]
+        self.assertEqual(by["first"]["status"], "failed")
+        self.assertEqual(by["second"]["status"], "skipped")
+        self.assertEqual(by["s"]["status"], "failed")
+        self.assertEqual(by["report"]["status"], "passed")
+        self.assertEqual(self.calls("second"), [])
+        self.assertEqual((self.runs / "r" / "cleanup.txt").read_text().split(), ["ran"])
+
+    def test_stop_group_skips_unstarted_independent_member(self):
+        # 'other' does not need 'first' but is only startable after 'gate', which is slower than
+        # first's failure: it must be skipped, not run.
+        self.flow("sc", """
+            flow = "sc"
+            [[steps]]
+            id = "s"
+            after = ["first", "other"]
+            kind = "group"
+            [[steps]]
+            id = "gate"
+            agent = "worker"
+            [[steps]]
+            id = "first"
+            agent = "worker"
+            group = "s"
+            on_fail = "stop_group"
+            [[steps]]
+            id = "other"
+            after = ["gate"]
+            agent = "worker"
+            group = "s"
+        """)
+        self.plan({"first": {"outcome": "fail bad"}, "gate": {"sleep": 2}})
+        self.start("sc", "r", expect=1)
+        by = self.final("r")["by"]
+        self.assertEqual((by["other"]["status"], by["s"]["status"], by["gate"]["status"]),
+                         ("skipped", "failed", "passed"))
+        self.assertEqual(self.calls("other"), [])
+
+
+# ===================================================================== for_each_manifests
+class ForEach(Base):
+    def for_each_setup(self, items, *, on_item_fail="continue", parallel=2, max_items=10, verify=False,
+                    items_key=True):
+        ex = self.pyscript("item", """
+            import sys
+            slug = sys.argv[1]
+            print("item " + slug)
+            sys.exit(3 if slug.startswith("bad") else 0)
+        """)
+        self.flow("item", f"""
+            flow = "item"
+            [vars.slug]
+            required = true
+            [[steps]]
+            id = "work"
+            [steps.run]
+            command = ["{ex}", "{{{{slug}}}}"]
+        """)
+        data = {"items": items} if items_key else items
+        (self.home / "items.json").write_text(json.dumps(data), encoding="utf-8")
+        self.flow("batch", f"""
+            flow = "batch"
+            [[steps]]
+            id = "fan"
+            [steps.for_each]
+            flow = "item"
+            items = "{{{{home}}}}/items.json"
+            {'items_key = "items"' if items_key else ''}
+            item_vars = {{ slug = "{{slug}}" }}
+            max_items = {max_items}
+            parallel = {parallel}
+            on_item_fail = "{on_item_fail}"
+            {'verify = "{{home}}/items.sha256"' if verify else ''}
+        """)
+
+    def test_for_each_runs_one_child_per_item(self):
+        self.for_each_setup([{"slug": "one"}, {"slug": "two"}, {"slug": "three"}])
+        self.start("batch", "b")
+        self.assertEqual(self.final("b")["by"]["fan"]["status"], "passed")
+        for i in (1, 2, 3):
+            self.assertEqual(self.final(f"b.{i}")["status"], "passed")
+        out = self.cli("status", "b").stdout
+        for i in (1, 2, 3):
+            self.assertRegex(out, rf"item {i}: b\.{i}\s+passed")
+        snap = json.loads((self.runs / "b.2" / "vars.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap, {"slug": "two"})
+
+    def test_plain_list_without_items_key(self):
+        self.for_each_setup([{"slug": "one"}], items_key=False)
+        self.start("batch", "b")
+        self.assertEqual(self.final("b.1")["status"], "passed")
+
+    def test_continue_on_item_fail_soft_fails(self):
+        self.for_each_setup([{"slug": "ok-1"}, {"slug": "bad-2"}, {"slug": "ok-3"}])
+        self.start("batch", "b")
+        self.assertEqual(self.final("b")["by"]["fan"]["status"], "soft_failed")
+        self.assertEqual([self.final(f"b.{i}")["status"] for i in (1, 2, 3)], ["passed", "failed", "passed"])
+
+    def test_all_items_failing_fails_the_for_each(self):
+        self.for_each_setup([{"slug": "bad-1"}, {"slug": "bad-2"}])
+        self.start("batch", "b", expect=1)
+        self.assertEqual(self.final("b")["by"]["fan"]["status"], "failed")
+
+    def test_abort_on_item_fail_skips_the_rest(self):
+        self.for_each_setup([{"slug": "bad-1"}, {"slug": "ok-2"}, {"slug": "ok-3"}], on_item_fail="stop", parallel=1)
+        self.start("batch", "b", expect=1)
+        self.assertEqual(self.final("b")["by"]["fan"]["status"], "failed")
+        self.assertEqual(self.final("b.1")["status"], "failed")
+        for i in (2, 3):
+            self.assertEqual(self.status(f"b.{i}")[0], "skipped")
+            self.assertFalse((self.runs / f"b.{i}" / "flow_status.json").exists())
+
+    def test_max_items_exceeded_starts_nothing(self):
+        self.for_each_setup([{"slug": f"s{i}"} for i in range(3)], max_items=2)
+        self.start("batch", "b", expect=1)
+        self.assertEqual(self.final("b")["by"]["fan"]["status"], "failed")
+        self.assertFalse((self.runs / "b.1").exists())
+
+    def test_verify_stamp(self):
+        import hashlib
+        self.for_each_setup([{"slug": "one"}], verify=True)
+        raw = (self.home / "items.json").read_bytes()
+        (self.home / "items.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+        self.start("batch", "bad", expect=1)
+        self.assertEqual(self.final("bad")["by"]["fan"]["status"], "failed")
+        self.assertFalse((self.runs / "bad.1").exists(), "nothing starts on a stamp mismatch")
+        (self.home / "items.sha256").write_text(hashlib.sha256(raw).hexdigest() + "  items.json\n", encoding="utf-8")
+        self.start("batch", "good")
+        self.assertEqual(self.final("good.1")["status"], "passed")
+
+    def test_missing_verify_stamp_fails(self):
+        self.for_each_setup([{"slug": "one"}], verify=True)
+        self.start("batch", "b", expect=1)
+        self.assertFalse((self.runs / "b.1").exists())
+
+    def test_resume_of_a_for_each_child_is_refused(self):
+        self.for_each_setup([{"slug": "one"}])
+        self.start("batch", "b")
+        p = self.cli("resume", "b.1")
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("b", p.stderr)
+
+    def test_for_each_children_not_listed_as_top_level_runs(self):
+        self.for_each_setup([{"slug": "one"}])
+        self.start("batch", "b")
+        ids = [l.split()[0] for l in self.cli("status").stdout.splitlines() if l.strip()]
+        self.assertEqual(ids, ["b"])
+
+
+# ===================================================================== status / events
+class StatusEvents(Base):
+    def test_status_list_and_events(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        self.start("s", "r-one")
+        self.plan({"a": {"outcome": "fail no"}})
+        self.start("s", "r-two", expect=1)
+        lines = self.cli("status").stdout.splitlines()
+        rows = {l.split()[0]: l.split()[1] for l in lines if l.strip()}
+        self.assertEqual(rows, {"r-one": "passed", "r-two": "failed"})
+        self.assertEqual(lines[0].split()[0], "r-two", "most recent first")
+        ev = self.cli("events", "r-one")
+        self.assertEqual(ev.returncode, 0)
+        kinds = [l.split()[2] for l in ev.stdout.splitlines() if len(l.split()) >= 3]
+        for k in ("created", "attempt", "passed", "finished"):
+            self.assertIn(k, kinds)
+        self.assertLess(kinds.index("created"), kinds.index("finished"))
+        self.assertTrue(any(l.split()[1] == "a" for l in ev.stdout.splitlines() if len(l.split()) > 2))
+        n2 = self.cli("events", "r-one", "--n", "2").stdout.splitlines()
+        self.assertEqual(len([l for l in n2 if l.strip()]), 2)
+        self.assertIn("finished", n2[-1], "--n keeps the most recent events")
+
+    def test_status_unknown_run(self):
+        p = self.cli("status", "nope")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotEqual(self.cli("abort", "nope").returncode, 0)
+        self.assertNotEqual(self.cli("resume", "nope").returncode, 0)
+
+
+# ===================================================================== abort / resume
+class AbortResume(Base):
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_signal_aborts_runs_cleanup_and_force_resume(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig.name):
+                rid = f"sig-{sig.name.lower()}"
+                self.flow("sg", """
+                    flow = "sg"
+                    [[steps]]
+                    id = "a"
+                    [steps.run]
+                    command = ["sh", "-c", "test -e $RUN_DIR/started && exit 0; sleep 300 & echo $! > $RUN_DIR/child; touch $RUN_DIR/started; wait"]
+                    [[steps]]
+                    id = "clean"
+                    after = ["a"]
+                    cleanup = true
+                    [steps.run]
+                    command = ["sh", "-c", "sleep 0.5; echo ran >> $RUN_DIR/clean.txt"]
+                """)
+                run = self.runs / rid
+                p = subprocess.Popen(CMD + ["start", "sg", "--run-id", rid], env=self.env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True)
+                try:
+                    end = time.time() + 20
+                    while not (run / "started").exists() and time.time() < end:
+                        time.sleep(0.05)
+                    self.assertTrue((run / "started").exists(), "the step started")
+                    p.send_signal(sig)
+                    out, _ = p.communicate(timeout=20)
+                finally:
+                    p.kill()
+                    p.wait()
+                self.assertEqual(p.returncode, 1, out)
+                self.assertIn(f"{rid}: aborted", out)
+                child = int((run / "child").read_text())
+                time.sleep(0.3)
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
+                self.assertTrue(state == "" or state.startswith("Z"), f"grandchild still alive: {state}")
+                self.assertEqual((run / "clean.txt").read_text().split(), ["ran"], "cleanup finishes after the signal")
+                self.assertEqual(self.cli("resume", rid).returncode, 3)
+                r = self.cli("resume", rid, "--force")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_abort_kills_agent_cleanup_runs_and_force_resume(self):
+        mark = self.pyscript("mark", """
+            import os
+            open(os.path.join(os.environ["RUN_DIR"], "cleanup.txt"), "a").write("ran\\n")
+        """)
+        self.flow("ab", f"""
+            flow = "ab"
+            [[steps]]
+            id = "slow"
+            {AGENT}
+            [[steps]]
+            id = "after"
+            after = ["slow"]
+            {AGENT}
+            [[steps]]
+            id = "cleanup"
+            after = ["after"]
+            cleanup = true
+            [steps.run]
+            command = ["{mark}"]
+        """)
+        self.plan({"slow": [{"sleep": 60, "write": {"late.txt": "x"}}, {"outcome": "pass"}]})
+        p = self.start("ab", "r", "--detach")
+        self.detached_pid(p)
+        self.wait_for(lambda: self.calls("slow"), 30, "slow agent started")
+        busy = self.cli("resume", "r")
+        self.assertEqual(busy.returncode, 4, busy.out)
+        t0 = time.time()
+        a = self.cli("abort", "r")
+        self.assertEqual(a.returncode, 0, a.out)
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        self.assertLess(time.time() - t0, 30)
+        time.sleep(0.5)
+        self.assertFalse((self.runs / "r" / "late.txt").exists(), "the aborted agent was killed")
+        by = self.final("r")["by"]
+        self.assertEqual((by["slow"]["status"], by["after"]["status"]), ("skipped", "skipped"))
+        self.assertEqual((self.runs / "r" / "cleanup.txt").read_text().split(), ["ran"], "cleanup runs on abort")
+        self.assertEqual(self.calls("after"), [])
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 3, p.out)
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        d = self.final("r")
+        self.assertEqual(d["status"], "passed")
+        self.assertEqual(len(self.calls("slow")), 2)
+        self.assertEqual(len(self.calls("after")), 1)
+        self.assertEqual((self.runs / "r" / "cleanup.txt").read_text().split(), ["ran", "ran"],
+                         "a cleanup that ran during the abort runs again on forced resume")
+
+    def test_abort_pending_run_then_resume_requires_force(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        self.plan({"a": [{"sleep": 60}, {}]})
+        p = self.start("s", "r", "--detach")
+        self.detached_pid(p)
+        self.wait_for(lambda: self.calls("a"), 30, "agent started")
+        self.assertEqual(self.cli("abort", "r").returncode, 0)
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        self.assertEqual(self.cli("resume", "r", "--detach").returncode, 3)
+
+    def test_resume_after_killed_runner(self):
+        self.flow("rs", f"""
+            flow = "rs"
+            [[steps]]
+            id = "first"
+            {AGENT}
+            [[steps]]
+            id = "second"
+            after = ["first"]
+            title = "ORIGINAL-TEXT"
+            {AGENT}
+        """)
+        self.plan({"second": [{"sleep": 60}, {"outcome": "pass"}]})
+        p = self.start("rs", "r", "--detach")
+        pid = self.detached_pid(p)
+        self.wait_for(lambda: self.calls("second"), 30, "second step started")
+        kill_tree(pid)
+        time.sleep(1.0)
+        st, steps = self.status("r")
+        self.assertEqual(st, "running", "a killed runner leaves the run running")
+        self.assertEqual(steps["first"][0], "passed")
+        # the flow is snapshotted at start: editing it must not change the resumed step
+        self.flow("rs", (self.flows / "rs.toml").read_text(encoding="utf-8").replace("ORIGINAL-TEXT", "EDITED-TEXT"))
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(len(self.calls("first")), 1, "passed steps never re-run")
+        c = self.calls("second")
+        self.assertEqual(len(c), 2, "the interrupted step re-runs")
+        self.assertIn("ORIGINAL-TEXT", c[1]["prompt"])
+        self.assertNotIn("EDITED-TEXT", c[1]["prompt"])
+        self.assertEqual(self.final("r")["status"], "passed")
+
+    def test_resume_of_finished_run_reruns_nothing(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        self.start("s", "r")
+        self.assertEqual(self.cli("resume", "r").returncode, 0)
+        self.assertEqual(len(self.calls("a")), 1)
+
+    def test_detached_resume(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [steps.retry]
+            max_attempts = 1
+        """)
+        self.plan({"a": [{"outcome": "retry x"}, {"outcome": "pass"}]})
+        self.start("s", "r", expect=1)
+        p = self.cli("resume", "r", "--detach")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.detached_pid(p)
+        self.assertEqual(self.wait_run("r", timeout=30), "failed", "a resume does not re-open a finished failure")
+
+
+# ===================================================================== sessions / env / providers / utf-8
+class SessionsEnv(Base):
+    def test_continuation_group_reuses_session(self):
+        self.flow("g", """
+            flow = "g"
+            [[steps]]
+            id = "a"
+            agent = "worker"
+            thread = "draft"
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            agent = "worker"
+            thread = "draft"
+            [[steps]]
+            id = "c"
+            after = ["b"]
+            agent = "worker"
+            [[steps]]
+            id = "d"
+            after = ["c"]
+            agent = "checker"
+            thread = "draft"
+        """)
+        self.start("g", "r")
+        a, b, c, d = (self.calls(s)[0] for s in "abcd")
+        self.assertTrue(a["session"])
+        self.assertEqual(b["session"], a["session"])
+        self.assertEqual((a["resume"], b["resume"]), (False, True))
+        self.assertIn("ROLE-MARKER-worker", a["prompt"])
+        self.assertNotIn("ROLE-MARKER-worker", b["prompt"], "a resumed session gets no repeated role prompt")
+        self.assertNotEqual(c["session"], a["session"])
+        self.assertFalse(c["resume"])
+        self.assertNotEqual(d["session"], a["session"], "a group is per agent")
+        self.assertFalse(d["resume"])
+
+    def test_sessions_are_per_run(self):
+        self.flow("g", """
+            flow = "g"
+            [[steps]]
+            id = "a"
+            agent = "worker"
+            thread = "x"
+        """)
+        self.start("g", "r1")
+        self.start("g", "r2")
+        s = self.calls("a")
+        self.assertNotEqual(s[0]["session"], s[1]["session"])
+        self.assertFalse(s[1]["resume"])
+
+    def test_builtin_vars_and_step_env(self):
+        dump = self.pyscript("dump", """
+            import json, os, sys
+            keys = ["FLOW_HOME", "RUN_DIR", "RUN_JSON", "PY", "FLOW_DONE", "FLOWRUN", "FLOW_RUN_ID", "FLOW_STEP"]
+            json.dump({"argv": sys.argv[1:], "env": {k: os.environ.get(k) for k in keys}},
+                      open(os.path.join(os.environ["RUN_DIR"], "dump.json"), "w"))
+        """)
+        self.flow("b", f"""
+            flow = "b"
+            description = "run {{{{run_id}}}}"
+            [[steps]]
+            id = "x"
+            [steps.run]
+            command = ["{dump}", "{{{{home}}}}", "{{{{run_dir}}}}", "{{{{py}}}}", "{{{{run_id}}}}"]
+            [[steps]]
+            id = "ag"
+            after = ["x"]
+            {AGENT}
+        """)
+        self.start("b", "bv-1")
+        d = json.loads((self.runs / "bv-1" / "dump.json").read_text(encoding="utf-8"))
+        home, run_dir, py, rid = d["argv"]
+        self.assertEqual(norm(home), norm(self.home))
+        self.assertEqual(norm(run_dir), norm(self.runs / "bv-1"))
+        self.assertTrue(Path(py).is_file(), py)
+        self.assertEqual(rid, "bv-1")
+        e = d["env"]
+        self.assertEqual(norm(e["FLOW_HOME"]), norm(self.home))
+        self.assertEqual(norm(e["RUN_DIR"]), norm(self.runs / "bv-1"))
+        self.assertEqual(norm(e["RUN_JSON"]), norm(self.runs / "bv-1" / "run.json"))
+        self.assertTrue(Path(e["PY"]).is_file())
+        self.assertTrue(Path(e["FLOW_DONE"]).is_file())
+        self.assertTrue(Path(e["FLOWRUN"]).is_file(), "exec steps get $FLOWRUN")
+        self.assertEqual((e["FLOW_RUN_ID"], e["FLOW_STEP"]), ("bv-1", "x"))
+        ae = self.calls("ag")[0]["env"]
+        self.assertEqual(norm(ae["RUN_DIR"]), norm(self.runs / "bv-1"))
+        self.assertEqual((ae["FLOW_RUN_ID"], ae["FLOW_STEP"]), ("bv-1", "ag"))
+        self.assertTrue(ae["FLOW_OUTCOME"], "agents get FLOW_OUTCOME")
+        self.assertTrue(all(ae[k] for k in ("FLOW_HOME", "RUN_JSON", "PY", "FLOW_DONE")))
+        self.assertTrue(Path(ae["FLOW_DONE"]).is_file())
+        self.assertTrue(Path(ae["FLOWRUN"]).is_file(), "agents get $FLOWRUN")
+
+    def test_inherited_flow_outcome_does_not_leak_into_exec(self):
+        dump = self.pyscript("dump", """
+            import json, os
+            json.dump({"o": os.environ.get("FLOW_OUTCOME"), "g": os.environ.get("FLOW_ITERATION")},
+                      open(os.path.join(os.environ["RUN_DIR"], "dump.json"), "w"))
+        """)
+        self.flow("b", f"""
+            flow = "b"
+            [[steps]]
+            id = "x"
+            [steps.run]
+            command = ["{dump}"]
+        """)
+        self.start("b", "r", env={"FLOW_OUTCOME": str(self.home / "stolen.json"), "FLOW_ITERATION": "9"})
+        d = json.loads((self.runs / "r" / "dump.json").read_text(encoding="utf-8"))
+        self.assertEqual((d["o"], d["g"]), (None, None))
+
+    def test_provider_switching_codex_and_copilot(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        for prov in ("claude", "codex", "copilot", "command"):
+            p = self.cli("show", "s", "--provider", prov)
+            self.assertEqual(p.returncode, 0, f"{prov}: {p.out}")
+            p = self.cli("show", "s", env={"FLOW_PROVIDER": prov})
+            self.assertEqual(p.returncode, 0, f"env {prov}: {p.out}")
+        # flowrun.toml provider key works and invalid provider fails exit 2
+        (self.home / "flowrun.toml").write_text('provider = "codex"\n', encoding="utf-8")
+        p = self.cli("show", "s")
+        self.assertEqual(p.returncode, 0, p.out)
+        (self.home / "flowrun.toml").write_text('provider = "bogus"\n', encoding="utf-8")
+        p = self.cli("show", "s")
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("provider must be one of", p.stderr)
+        (self.home / "flowrun.toml").unlink()
+
+    def test_v05_init_status_json_timings_logs_and_decoupled_status(self):
+        # 1. flowrun init scaffolds a working workspace
+        init_dir = self.home / "scaffolded"
+        p = self.cli("init", str(init_dir))
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertTrue((init_dir / "flows" / "hello.toml").is_file())
+        self.assertTrue((init_dir / "agents" / "agents.toml").is_file())
+        p2 = self.cli("show", "hello", env={"FLOW_HOME": str(init_dir), "FLOW_FLOWS_DIR": None, "FLOW_AGENTS_DIR": None, "FLOW_RUNS_ROOT": None})
+        self.assertEqual(p2.returncode, 0, p2.out)
+
+        # 2. status --json, status --timings, and logs work (even if agents.toml is missing!)
+        self.flow("s", f'flow = "s"\n[[steps]]\nid = "a"\n{AGENT}\n')
+        self.start("s", "v05-run")
+        pj = self.cli("status", "v05-run", "--json")
+        self.assertEqual(pj.returncode, 0, pj.out)
+        data = json.loads(pj.stdout)
+        self.assertEqual((data["id"], data["status"]), ("v05-run", "passed"))
+        self.assertEqual(len(data["steps"]), 1)
+        self.assertIsNotNone(data["steps"][0]["duration_s"])
+        pt = self.cli("status", "v05-run", "--timings")
+        self.assertEqual(pt.returncode, 0, pt.out)
+        self.assertIn("elapsed=", pt.stdout)
+        pl = self.cli("logs", "v05-run", "a")
+        self.assertEqual(pl.returncode, 0, pl.out)
+        self.assertIn("a.1.log", pl.stdout)
+
+        # 3. status / events / abort work when agents.toml is missing
+        ag = self.home / "agents" / "agents.toml"
+        saved = ag.read_text(encoding="utf-8")
+        try:
+            ag.unlink()
+            self.assertEqual(self.cli("status", "v05-run").returncode, 0)
+            self.assertEqual(self.cli("events", "v05-run").returncode, 0)
+        finally:
+            ag.write_text(saved, encoding="utf-8")
+
+    def test_utf8_in_prompts_and_output(self):
+        echo = self.pyscript("echo", """
+            import sys
+            sys.stdout.reconfigure(encoding="utf-8")
+            print("exec says " + sys.argv[1])
+        """)
+        self.flow("u", f"""
+            flow = "u"
+            description = "Unicode {{{{greet}}}}"
+            [vars]
+            greet = "x"
+            [[steps]]
+            id = "a"
+            title = "Title {{{{greet}}}}"
+            prompt = "Say {{{{greet}}}} ✓"
+            {AGENT}
+            [[steps]]
+            id = "e"
+            after = ["a"]
+            [steps.run]
+            command = ["{echo}", "{{{{greet}}}}"]
+        """)
+        sh = self.cli("show", "u", "--var", f"greet={UNI}")
+        self.assertEqual(sh.returncode, 0, sh.out)
+        self.assertIn(UNI, sh.stdout)
+        self.plan({"a": {"write": {"out.md": UNI}}})
+        self.start("u", "r", "--var", f"greet={UNI}")
+        pr = self.calls("a")[0]["prompt"]
+        self.assertIn(f"Say {UNI} ✓", pr)
+        self.assertEqual((self.runs / "r" / "out.md").read_text(encoding="utf-8"), UNI)
+        self.assertEqual(json.loads((self.runs / "r" / "vars.json").read_text(encoding="utf-8")), {"greet": UNI})
+        ev = self.cli("events", "r", "--n", "200")
+        self.assertEqual(ev.returncode, 0, ev.out)
+        # event details may be JSON with \u escapes (Python) or raw UTF-8; either must decode to UNI
+        esc = json.dumps(UNI)[1:-1]
+        self.assertTrue(UNI in ev.stdout or esc in ev.stdout, "exec output with UTF-8 survives into the event log")
+        self.assertEqual(self.cli("status", "r").returncode, 0)
+
+
+# ===================================================================== flowrun.toml (per-home config)
+class HomeConfig(Base):
+    def cfg(self, text: str) -> None:
+        (self.home / "flowrun.toml").write_text(textwrap.dedent(text), encoding="utf-8")
+
+    def dump_flow(self) -> None:
+        dump = self.pyscript("dump", """
+            import json, os, sys
+            json.dump({"argv": sys.argv[1:], "env": dict(os.environ)},
+                      open(os.path.join(os.environ["RUN_DIR"], "dump.json"), "w", encoding="utf-8"))
+        """)
+        self.flow("d", f"""
+            flow = "d"
+            description = "notes={{{{notes}}}}"
+            [[steps]]
+            id = "x"
+            [steps.run]
+            command = ["{dump}", "{{{{notes}}}}", "{{{{tag}}}}"]
+            [[steps]]
+            id = "ag"
+            after = ["x"]
+            {AGENT}
+        """)
+
+    def test_vars_env_and_clear_env(self):
+        self.cfg("""
+            clear_env = ["JOB_RUN_JSON", "JOB_BATCH_JSON"]
+            [vars]
+            notes = "{{home}}/notes"
+            tag = "{{run_id}}@{{run_dir}}"
+            [env]
+            NOTES = "{{home}}/notes"
+            HN = "{{home_native}}"
+            PYV = "{{py}}"
+            ENABLE_CLAUDEAI_MCP_SERVERS = "false"
+        """)
+        self.dump_flow()
+        sh = self.cli("show", "d")
+        self.assertEqual(sh.returncode, 0, sh.out)
+        self.assertIn("notes=" + self.home.as_posix() + "/notes", sh.stdout)
+        self.start("d", "hc-1", env={"JOB_RUN_JSON": "stale.json", "JOB_BATCH_JSON": "stale2.json", "KEEP_ME": "1"})
+        d = json.loads((self.runs / "hc-1" / "dump.json").read_text(encoding="utf-8"))
+        self.assertEqual(d["argv"], [self.home.as_posix() + "/notes", "hc-1@" + (self.runs / "hc-1").as_posix()])
+        e = d["env"]
+        self.assertEqual(e["NOTES"], self.home.as_posix() + "/notes")
+        self.assertEqual(e["HN"], str(self.home))
+        self.assertEqual(e["PYV"], e["PY"])
+        self.assertEqual(e["ENABLE_CLAUDEAI_MCP_SERVERS"], "false")
+        self.assertNotIn("JOB_RUN_JSON", e)
+        self.assertNotIn("JOB_BATCH_JSON", e)
+        self.assertEqual(e.get("KEEP_ME"), "1")
+        self.assertEqual(len(self.calls("ag")), 1)  # agents get the same env() (fake agent logs fixed keys only)
+
+    def test_protocol_file_replaces_generic_protocol(self):
+        (self.home / "PROTO.md").write_text("## House rules\nPROTO-MARKER only this.\n", encoding="utf-8")
+        self.cfg('protocol_file = "PROTO.md"\n')
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        self.start("s", "pf")
+        pr = self.calls("a")[0]["prompt"]
+        self.assertIn("PROTO-MARKER only this.", pr)
+        self.assertNotIn("How this step works", pr)
+        self.assertTrue(pr.index("ROLE-MARKER-worker") < pr.index("PROTO-MARKER"))
+
+    def test_python_from_config_and_flow_python_wins(self):
+        self.dump_flow()
+        self.cfg(f'python = "{PY}"\n[vars]\nnotes = "{{{{py}}}}"\ntag = "t"\n')
+        sh = self.cli("show", "d", env={"FLOW_PYTHON": None})
+        self.assertIn("notes=" + PY, sh.stdout)
+        self.start("d", "py-1", env={"FLOW_PYTHON": None})
+        d = json.loads((self.runs / "py-1" / "dump.json").read_text(encoding="utf-8"))
+        self.assertEqual(d["env"]["PY"], PY)
+        self.assertEqual(d["argv"][0], PY)
+        missing = "C:/no/such/python.exe" if os.name == "nt" else "/no/such/python"
+        self.cfg(f'python = "{missing}"\n[vars]\nnotes = "{{{{py}}}}"\ntag = "t"\n')
+        sh = self.cli("show", "d", env={"FLOW_PYTHON": None})
+        self.assertEqual(sh.returncode, 0, sh.out)
+        self.assertIn("notes=" + missing, sh.stdout)
+        sh = self.cli("show", "d", env={"FLOW_PYTHON": PY})
+        self.assertIn("notes=" + PY, sh.stdout)
+
+    def test_dirs_from_config_relative_to_home_and_env_wins(self):
+        alt = self.home / "custom"
+        (alt / "flows").mkdir(parents=True)
+        shutil.copytree(self.agents, alt / "agents")
+        (alt / "flows" / "only.toml").write_text(textwrap.dedent(f"""
+            flow = "only"
+            description = "from-alt"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """), encoding="utf-8")
+        self.cfg('flows_dir = "custom/flows"\nagents_dir = "custom/agents"\nruns_root = "alt-runs"\n')
+        no_env = {"FLOW_FLOWS_DIR": None, "FLOW_AGENTS_DIR": None, "FLOW_RUNS_ROOT": None}
+        sh = self.cli("show", "only", env=no_env)
+        self.assertEqual(sh.returncode, 0, sh.out)
+        self.assertIn("from-alt", sh.stdout)
+        self.start("only", "dr", env=no_env)
+        self.assertTrue((self.home / "alt-runs" / "dr" / "flow_status.json").exists())
+        self.assertFalse((self.runs / "dr").exists())
+        # the env vars still win over the config
+        sh = self.cli("show", "only")
+        self.assertEqual(sh.returncode, 2, sh.out)
+        self.assertIn("not found", sh.stderr)
+
+    def test_flow_config_overrides_path(self):
+        (self.home / "other.toml").write_text('[vars]\nwho = "from-other"\n', encoding="utf-8")
+        self.cfg('[vars]\nwho = "from-default"\n')
+        self.flow("w", f"""
+            flow = "w"
+            description = "who={{{{who}}}}"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        self.assertIn("who=from-default", self.cli("show", "w").stdout)
+        self.assertIn("who=from-other", self.cli("show", "w", env={"FLOW_CONFIG": str(self.home / "other.toml")}).stdout)
+        p = self.cli("show", "w", env={"FLOW_CONFIG": str(self.home / "missing.toml")})
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("config error", p.stderr)
+
+    def test_strict_errors_exit_2(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        cases = [
+            ('flow_dir = "x"\n', "unknown key(s) flow_dir"),
+            ("python = 3\n", "python must be a string"),
+            ('clear_env = "X"\n', "clear_env must be a list"),
+            ('[env]\nX = "{{nope}}"\n', "unknown placeholder {{nope}}"),
+            ('protocol_file = "missing.md"\n', "protocol_file"),
+            ("= broken\n", "invalid TOML"),
+        ]
+        for text, want in cases:
+            self.cfg(text)
+            for args in (("show", "s"), ("start", "s", "--run-id", "bad")):
+                p = self.cli(*args)
+                self.assertEqual(p.returncode, 2, (text, p.out))
+                self.assertIn("config error:", p.stderr)
+                self.assertIn(want, p.stderr)
+        self.assertFalse((self.runs / "bad").exists())
+
+    def test_vars_must_not_shadow_builtins(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        for name in ("home", "run_dir", "py", "run_id"):
+            self.cfg(f'[vars]\n{name} = "x"\n')
+            p = self.cli("show", "s")
+            self.assertEqual(p.returncode, 2, p.out)
+            self.assertIn(f"[vars] {name} shadows a built-in", p.stderr)
+        # a flow var that clashes with a config var is a flow error (like a builtin clash)
+        self.cfg('[vars]\nnotes = "x"\n')
+        self.flow("c", f"""
+            flow = "c"
+            [vars]
+            notes = "y"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        p = self.cli("show", "c")
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("clash with builtin vars", p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

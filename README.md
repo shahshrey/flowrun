@@ -1,0 +1,188 @@
+# flowrun
+
+A fast, single-binary runner for multi-step AI-agent flows, written in Rust. You describe a
+workflow as a TOML **flow** in `flows/<name>.toml`: a graph of steps where agent steps drive an
+agent CLI (`claude`, `codex`, `copilot`, or `command`), `run` steps execute commands, and **check** scripts
+decide whether a step really passed. Run state lives in SQLite, so a crashed or killed run resumes
+where it stopped.
+
+- One single binary (`flowrun` / `flowrun.exe`, ~1.4 MB). Dependencies: `serde_json` and `toml` only.
+- **Platforms: Windows, Linux, and macOS.**
+  - SQLite loads dynamically at runtime (`winsqlite3.dll` on Windows, `libsqlite3` on Linux/macOS) — no C compiler needed.
+  - Process trees are contained with Job Objects on Windows and process groups (`SIGTERM` → `SIGKILL`) + `SIGINT`/`SIGTERM` handlers on Linux/macOS.
+
+Features: `after` dependencies (parallel where the graph allows), agent steps with shared `thread`
+context, `run` command steps, flat `check` scripts with retries and feedback, check loops with
+`substeps`, `group` + `cleanup` steps, `for_each` batches (one child run per item), `prompt_file`
+support, strict flow loading, resume after a crash, abort, Windows Job Object process containment
+(fail closed), detached runs.
+
+## Build
+
+```bash
+git clone https://github.com/shahshrey/flowrun
+cd flowrun
+cargo build --release   # -> target/release/flowrun (flowrun.exe on Windows)
+```
+
+On Linux, install the SQLite runtime library if it is missing (`libsqlite3-0` on Debian/Ubuntu).
+
+## Quick start
+
+```bash
+flowrun init my-project && cd my-project
+flowrun show hello                     # validate and print the step graph
+flowrun start hello --var name=Ada     # needs the claude CLI, or pass --provider codex|copilot
+flowrun status
+```
+
+Agents run with their permission prompts turned off. Read [SECURITY.md](SECURITY.md) before you
+run a flow that you did not write.
+
+## Tests
+
+- `cargo test --release`: unit tests, including engine tests that run `tests/fake_agent.py`.
+- `python -X utf8 -I conformance/test_cli.py`: black-box tests that drive the release binary
+  through its CLI only (set `FLOWRUN_CMD` to a JSON argv list to test another build).
+- `python -X utf8 -I conformance/bench.py --out bench.json`: CLI benchmark.
+
+Python is only needed for the tests and for Python steps. Agents record their result with the
+binary itself, `"$FLOWRUN" done pass` (see below).
+
+## Examples
+
+`flows/` holds `hello`, `review-loop` and `batch` (+ `batch-item`), with roles in `agents/`
+and helper scripts in `checks/` and `scripts/`:
+
+```bash
+target/release/flowrun show hello
+target/release/flowrun show review-loop --var topic=tides
+target/release/flowrun show batch
+```
+
+## Flow format (`flows/<name>.toml`)
+
+```toml
+flow = "review-loop"
+description = "Draft a short explainer on {{topic}} and revise until approved"
+
+[vars.topic]
+description = "What the explainer is about"
+required = true
+
+[[steps]]
+id = "write-and-review"
+title = "Write and review the explainer"
+
+[steps.check]
+command = ["checks/verdict_ok.py", "{{run_dir}}/verdict.json"]
+max_attempts = 3
+timeout = "30s"
+
+[[steps.substeps]]
+id = "write"
+agent = "writer"
+thread = "explainer"
+prompt = "Write or revise $RUN_DIR/explainer.md on {{topic}}."
+
+[[steps.substeps]]
+id = "review"
+after = ["write"]
+agent = "reviewer"
+prompt = "Review $RUN_DIR/explainer.md and write $RUN_DIR/verdict.json."
+```
+
+Key step fields:
+- Top-level: `flow`, `description`, `context_file = "prompts/context.md"` (optional shared context prepended to every agent step and snapshotted into `prompts.json`)
+- `id`, `title`, `after = ["step-id"]`, `timeout = "10m"`
+- Agent step: `agent = "writer"`, `thread = "name"` (optional shared serialized conversation), `prompt = "..."` or `prompt_file = "prompts/write.md"`
+- Command step: `[steps.run]` with `command = [...]`, `timeout = "1m"`, `retry_codes = [75]`
+- Check: `[steps.check]` with `command = [...]`, `max_attempts = 2`, `timeout = "30s"`
+- Retry: `[steps.retry]` with `max_attempts = 2`, `on_fail = "fail" | "continue"`, `backoff = "2s"` (optional exponential backoff)
+- Loop: `[[steps.substeps]]` + `[steps.check]`
+- Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`
+- Group + cleanup: `kind = "group"`, `group = "<group id>"`, `on_fail = "stop_group"`, `cleanup = "<group id>"` (or `cleanup = true` for flow-level cleanup)
+
+## CLI
+
+```bash
+flowrun init [<dir>]
+flowrun show hello
+flowrun start hello --var name=Ada [--detach] [--run-id ID] [--provider claude|codex|copilot|command]
+flowrun resume <run id> [--detach] [--force]
+flowrun status [<run id>] [--json] [--timings]
+flowrun logs <run id> [<step>] [--follow]
+flowrun abort <run id>
+flowrun events <run id> [--n 50]
+flowrun done pass | retry <reason> | fail <reason>
+```
+
+Environment variables:
+- `FLOW_HOME`, `FLOW_FLOWS_DIR`, `FLOW_AGENTS_DIR`, `FLOW_RUNS_ROOT`, `FLOW_PROVIDER`,
+  `FLOW_AGENT_COMMAND`, `FLOW_ALLOW_UNCONTAINED`
+- Provider precedence: `--provider` flag > `FLOW_PROVIDER` env > `provider` in `flowrun.toml` >
+  `agents.toml` (`[agents.<name>]` / `[default]`) > `claude`. When switching providers, `model` and
+  `effort` come from `[providers.<provider>]` so another provider's model name does not leak.
+- `FLOW_DB_SYNC=normal`: opt-in faster state commits (WAL; survives process crashes).
+- `FLOW_PYTHON`: Python interpreter handed to steps as `$PY` and `{{py}}` (defaults to first
+  `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).
+
+Every step receives `FLOW_HOME`, `RUN_DIR` (forward slashes), `FLOW_RUN_DIR` (native path),
+`RUN_JSON` (`$RUN_DIR/run.json`), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, and `FLOW_STEP`. Checks also
+receive `FLOW_ITERATION` (attempt number).
+
+### Per-home config: `flowrun.toml`
+
+Optional `<FLOW_HOME>/flowrun.toml` (or `FLOW_CONFIG`):
+
+```toml
+flows_dir = "flows"              # relative to FLOW_HOME; FLOW_FLOWS_DIR still wins
+agents_dir = "agents"            # FLOW_AGENTS_DIR still wins
+runs_root = "flow-runs"          # FLOW_RUNS_ROOT still wins
+python = "/usr/bin/python3"      # $PY / {{py}}; FLOW_PYTHON still wins
+protocol_file = "agents/PROTOCOL.md"  # replaces the generic "How this step works" block
+clear_env = ["GITHUB_TOKEN"]     # removed from every step's inherited env
+[vars]                           # extra placeholders for every flow
+notes = "{{home}}/notes"
+[env]                            # extra env vars for every step (agents, commands, checks)
+NOTES = "{{home}}/notes"
+PROJECT_HOME = "{{home_native}}"
+```
+
+`[vars]` / `[env]` values may use `{{home}}`, `{{run_dir}}`, `{{run_id}}`, `{{py}}`, and
+`{{home_native}}`.
+
+### The done command (`"$FLOWRUN" done pass`)
+
+Every agent, command, and check step gets `FLOWRUN`: the path of the running `flowrun` executable
+(forward slashes). Agents record their result as their last action:
+
+```bash
+"$FLOWRUN" done pass
+"$FLOWRUN" done retry <short_reason>   # temporary failure (retried)
+"$FLOWRUN" done fail <short_reason>    # permanent failure (not retried)
+```
+
+It writes `{"outcome": ...}` JSON to `$FLOW_OUTCOME` and needs no Python.
+
+## Design
+
+| Module | Notes |
+|---|---|
+| `main.rs` | CLI parsing (`init`, `show`, `start`, `resume`, `status`, `logs`, `abort`, `events`, `done`) |
+| `flow.rs` | Strict TOML flow loader, validation, placeholder expansion, topological sort |
+| `state.rs` | SQLite schema, step/run state, events, session store |
+| `agents.rs` | Providers (`claude`, `codex`, `copilot`, `command`), prompt builder, process containment |
+| `engine.rs` | Scheduler, attempts, checks, loops, groups, `for_each`, abort, resume |
+| `homecfg.rs` | Optional `flowrun.toml` per-home config |
+| `lock.rs` | Exclusive run lock (`LockFileEx` / `flock`) |
+| `sqlite.rs` | The OS SQLite library, loaded at runtime via FFI |
+| `sys.rs` | OS layer: Job Objects, signals, sessions, waits, file locks |
+| `pyfmt.rs` | Stable JSON formatting, repr, path helpers |
+| `regex.rs` | Built-in regex engine for var `pattern` validation |
+| `sha256.rs` | `for_each` manifests and verify stamps |
+
+
+## License
+
+MIT. See [LICENSE](LICENSE).

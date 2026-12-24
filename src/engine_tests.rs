@@ -1,0 +1,476 @@
+//! Engine tests (white-box, with the Python fake agent tests/fake_agent.py through provider = "command").
+use crate::engine::{find_python, Config, Engine};
+use crate::err::Error;
+use crate::lock::FileLock;
+use crate::pyfmt::{posix, pstr};
+use crate::state::F;
+use serde_json::{json, Value as J};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const AGENTS_TOML: &str = "[default]\nprovider = \"command\"\nmax_parallel = 3\ntimeout_s = 60\n[agents.worker]\n[agents.checker]\n[agents.ops]\nmax_parallel = 1\n";
+
+struct T {
+    tmp: PathBuf,
+    flows: PathBuf,
+    runs: PathBuf,
+    script: PathBuf,
+    log: PathBuf,
+}
+
+fn fake() -> String {
+    posix(pstr(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fake_agent.py")))
+}
+
+impl T {
+    fn new() -> T {
+        let tmp = crate::pyfmt::resolve(&std::env::temp_dir().join(format!("flowtest-rs-{:x}", crate::pyfmt::rand_u64())));
+        let (flows, agents, runs) = (tmp.join("flows"), tmp.join("agents"), tmp.join("runs"));
+        for d in [&flows, &agents, &runs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(agents.join("agents.toml"), AGENTS_TOML).unwrap();
+        for a in ["worker", "checker", "ops"] {
+            std::fs::write(agents.join(format!("{a}.md")), format!("# {a}\nRole text for {a}.\n")).unwrap();
+        }
+        let t = T { script: tmp.join("script.json"), log: tmp.join("calls.jsonl"), tmp, flows, runs };
+        t.plan(json!({}));
+        t
+    }
+
+    fn engine(&self) -> Engine {
+        let mut c = Config::new(self.tmp.clone());
+        c.flows_dir = self.flows.clone();
+        c.agents_dir = self.tmp.join("agents");
+        c.runs_root = self.runs.clone();
+        c.command_override = Some(vec![find_python(), "-X".into(), "utf8".into(), "-I".into(), fake()]);
+        c.extra_env = vec![("FAKE_SCRIPT".into(), pstr(&self.script)), ("FAKE_LOG".into(), pstr(&self.log))];
+        c.log = false;
+        Engine::new(c).unwrap()
+    }
+
+    fn flow(&self, name: &str, text: &str) {
+        std::fs::write(self.flows.join(format!("{name}.toml")), text).unwrap();
+    }
+
+    fn script_file(&self, name: &str, body: &str) -> String {
+        let p = self.tmp.join(format!("{name}.py"));
+        std::fs::write(&p, body).unwrap();
+        posix(pstr(&p))
+    }
+
+    fn plan(&self, d: J) {
+        std::fs::write(&self.script, d.to_string()).unwrap();
+    }
+
+    fn calls(&self) -> Vec<J> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    fn steps_called(&self) -> Vec<String> {
+        self.calls().iter().map(|c| c["step"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn statuses(&self, e: &Engine, rid: &str) -> Vec<(String, String)> {
+        e.state().unwrap().steps(rid).unwrap().into_iter().map(|s| (s.path, s.status)).collect()
+    }
+
+    fn run(&self, name: &str) -> (Engine, String, String) {
+        let e = self.engine();
+        let rid = e.start(name, &[], None, None, None, None).unwrap();
+        let st = e.execute(&rid).unwrap();
+        (e, rid, st)
+    }
+}
+
+impl Drop for T {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tmp);
+    }
+}
+
+fn st(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+const AG: &str = "agent = \"worker\"";
+
+#[test]
+fn dag_order_and_parallel_barrier() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[[steps]]\nid = \"b\"\nafter = [\"a\"]\n{AG}\n[[steps]]\nid = \"c\"\nafter = [\"a\"]\n{AG}\n[[steps]]\nid = \"d\"\nafter = [\"b\", \"c\"]\n{AG}\n"));
+    t.plan(json!({"b": {"barrier": "bc", "parties": 2}, "c": {"barrier": "bc", "parties": 2}, "*": {}}));
+    let (_e, _rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    let order = t.steps_called();
+    assert_eq!(order[0], "a");
+    assert_eq!(order[3], "d");
+    assert!(t.calls().iter().all(|c| c["env_ok"] == json!(true) && c["prompt_has_role"] == json!(true)));
+}
+
+#[test]
+fn check_retries_with_feedback_then_passes_and_attempts_are_atomic() {
+    let t = T::new();
+    let chk = t.script_file("chk", "import os, sys\nfrom pathlib import Path\np = Path(os.environ['FLOW_RUN_DIR']) / 'out.txt'\nif p.exists() and p.read_text() == 'good':\n    print('ok'); sys.exit(0)\nprint('FAIL: out.txt must say good'); sys.exit(1)\n");
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.check]\ncommand = [\"{chk}\"]\nmax_attempts = 3\n"));
+    t.plan(json!({"a": [{"write": {"out.txt": "bad"}}, {"write": {"out.txt": "good"}, "require_feedback": "out.txt must say good"}]}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    let c = t.calls();
+    assert_eq!(c.len(), 2);
+    assert!(c[1]["feedback"].as_str().unwrap().contains("out.txt must say good"));
+    let row = e.state().unwrap().step(&rid, "a").unwrap();
+    assert_eq!((row.attempts, row.check_attempts, row.outcome.as_str()), (2, 2, "pass"));
+    let passed = e.state().unwrap().events(&rid, 200).unwrap().into_iter().filter(|x| x.kind == "passed").count();
+    assert_eq!(passed, 1);
+}
+
+#[test]
+fn hard_fail_does_not_retry_transient_does_and_soft_fail_counts() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"b\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"c\"\n{AG}\n[steps.retry]\nmax_attempts = 2\non_fail = \"continue\"\n[[steps]]\nid = \"d\"\nafter = [\"c\"]\n{AG}\n"));
+    t.plan(json!({"a": [{"outcome": "retry net"}, {"outcome": "none", "exit": 1}, {}], "b": {"outcome": "fail item_closed"},
+                  "c": {"outcome": "retry x"}, "d": {}}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "passed"), ("b", "failed"), ("c", "soft_failed"), ("d", "passed")]));
+    assert_eq!(s, "failed");
+    assert_eq!(e.state().unwrap().step(&rid, "b").unwrap().reason, "item_closed");
+    let called = t.steps_called();
+    assert_eq!(called.iter().filter(|x| *x == "a").count(), 3);
+    assert_eq!(called.iter().filter(|x| *x == "b").count(), 1);
+}
+
+#[test]
+fn loop_reruns_substeps_and_threads() {
+    let t = T::new();
+    let chk = t.script_file("chk", "import os, sys, json\nfrom pathlib import Path\nv = json.loads((Path(os.environ['FLOW_RUN_DIR']) / 'verdict.json').read_text())\nprint('PASS' if v['ok'] else 'FAIL: reviewer said revise: fix Q3'); sys.exit(0 if v['ok'] else 1)\n");
+    t.flow("f", &format!(r#"flow = "f"
+[[steps]]
+id = "research"
+agent = "worker"
+thread = "content"
+[[steps]]
+id = "questions"
+after = ["research"]
+[steps.check]
+command = ["{chk}"]
+max_attempts = 3
+[[steps.substeps]]
+id = "write"
+agent = "worker"
+thread = "content"
+[[steps.substeps]]
+id = "review"
+after = ["write"]
+agent = "checker"
+"#));
+    t.plan(json!({"research": {}, "write": [{}, {"require_feedback": "fix Q3"}],
+                  "review": [{"write": {"verdict.json": "{\"ok\": false}"}}, {"write": {"verdict.json": "{\"ok\": true}"}}]}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    assert_eq!(t.steps_called(), ["research", "questions/write", "questions/review", "questions/write", "questions/review"]);
+    let c = t.calls();
+    let w: Vec<&J> = c.iter().filter(|x| x["step"] == "research" || x["step"] == "questions/write").collect();
+    assert!(w.iter().all(|x| x["session"] == w[0]["session"]));
+    assert_eq!(w.iter().map(|x| x["resume"].as_bool().unwrap()).collect::<Vec<_>>(), [false, true, true]);
+    assert_eq!(w[1]["prompt_has_role"], json!(false));
+    let r: Vec<&J> = c.iter().filter(|x| x["step"] == "questions/review").collect();
+    assert_ne!(r[0]["session"], r[1]["session"]);
+    assert_eq!(e.state().unwrap().step(&rid, "questions").unwrap().attempts, 2);
+}
+
+#[test]
+fn group_stop_and_cleanup_runs_on_failure() {
+    let t = T::new();
+    t.flow("f", r#"flow = "f"
+[[steps]]
+id = "ship"
+after = ["m3"]
+kind = "group"
+[[steps]]
+id = "m1"
+agent = "worker"
+group = "ship"
+on_fail = "stop_group"
+[[steps]]
+id = "m2"
+after = ["m1"]
+agent = "worker"
+group = "ship"
+on_fail = "stop_group"
+[[steps]]
+id = "m3"
+after = ["m2"]
+agent = "worker"
+group = "ship"
+on_fail = "stop_group"
+[[steps]]
+id = "summary"
+after = ["ship"]
+agent = "ops"
+cleanup = "ship"
+"#);
+    t.plan(json!({"m2": {"outcome": "fail boom"}, "*": {}}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("ship", "failed"), ("m1", "passed"), ("m2", "failed"), ("m3", "skipped"), ("summary", "passed")]));
+    assert_eq!(s, "failed");
+}
+
+#[test]
+fn unsettleable_group_does_not_busy_loop() {
+    let t = T::new();
+    t.flow("f", r#"flow = "f"
+[[steps]]
+id = "ship"
+kind = "group"
+[[steps]]
+id = "m"
+after = ["ship"]
+agent = "worker"
+group = "ship"
+"#);
+    let t0 = Instant::now();
+    let (e, rid, s) = t.run("f");
+    assert!(t0.elapsed() < Duration::from_secs(20));
+    assert_eq!(s, "failed");
+    assert_eq!(t.statuses(&e, &rid), st(&[("ship", "skipped"), ("m", "skipped")]));
+}
+
+#[test]
+fn run_step_codes() {
+    let t = T::new();
+    let ok = t.script_file("ok", "print('done')\n");
+    let tr = t.script_file("tr", "import os, sys\nfrom pathlib import Path\np = Path(os.environ['RUN_DIR']) / 'n'\nn = int(p.read_text()) if p.exists() else 0\np.write_text(str(n + 1))\nsys.exit(0 if n >= 1 else 75)\n");
+    let hard = t.script_file("hard", "import sys; print('item is closed'); sys.exit(1)\n");
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n[steps.run]\ncommand = [\"{ok}\"]\n[[steps]]\nid = \"b\"\n[steps.run]\ncommand = [\"{tr}\"]\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"c\"\n[steps.run]\ncommand = [\"{hard}\"]\n[steps.retry]\nmax_attempts = 3\n"));
+    let (e, rid, _) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "passed"), ("b", "passed"), ("c", "failed")]));
+    let s = e.state().unwrap();
+    assert_eq!(s.step(&rid, "b").unwrap().attempts, 2);
+    assert_eq!(s.step(&rid, "c").unwrap().attempts, 1);
+    assert!(s.step(&rid, "c").unwrap().reason.contains("item is closed"));
+    assert!(t.calls().is_empty());
+}
+
+#[test]
+fn agent_timeout_kills_and_retries_and_pass_then_timeout_is_not_a_pass() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\ntimeout = \"2s\"\n{AG}\n[steps.retry]\nmax_attempts = 2\n"));
+    t.plan(json!({"a": [{"sleep": 30}, {}]}));
+    let t0 = Instant::now();
+    let (_e, _rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    assert!(t0.elapsed() < Duration::from_secs(20));
+    t.flow("g", &format!("flow = \"g\"\n[[steps]]\nid = \"a\"\ntimeout = \"2s\"\n{AG}\n"));
+    t.plan(json!({"a": {"sleep_after": 60}}));
+    let e = t.engine();
+    let rid = e.start("g", &[], None, None, None, None).unwrap();
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    assert!(e.state().unwrap().step(&rid, "a").unwrap().reason.contains("recorded pass but timed out"));
+}
+
+fn for_each_flows(t: &T, on_item_fail: &str, parallel: i64) {
+    t.flow("item", "flow = \"item\"\n[vars.key]\nrequired = true\n[[steps]]\nid = \"work\"\ntitle = \"Work on {{key}}\"\nagent = \"worker\"\n");
+    t.flow("batch", &format!("flow = \"batch\"\n[[steps]]\nid = \"run-items\"\n[steps.for_each]\nflow = \"item\"\nitems = \"{{{{run_dir}}}}/batch.json\"\nitems_key = \"items\"\nitem_vars = {{ key = \"{{key}}\" }}\non_item_fail = \"{on_item_fail}\"\nparallel = {parallel}\n"));
+}
+
+fn start_batch(t: &T, e: &Engine, n: usize) -> String {
+    let rid = e.start("batch", &[], None, None, None, None).unwrap();
+    let items: Vec<J> = (0..n).map(|i| json!({"key": format!("k{i}")})).collect();
+    std::fs::write(t.runs.join(&rid).join("batch.json"), json!({"items": items}).to_string()).unwrap();
+    rid
+}
+
+#[test]
+fn for_each_continue_soft_fails_and_manifest_resume() {
+    let t = T::new();
+    for_each_flows(&t, "continue", 2);
+    t.plan(json!({"*": {}}));
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 3);
+    assert_eq!(e.execute(&rid).unwrap(), "passed");
+    let kids: Vec<(String, String)> = e.state().unwrap().child_runs(&rid, "run-items").unwrap().into_iter().map(|r| (r.id, r.status)).collect();
+    assert_eq!(kids, st(&[(&format!("{rid}.1"), "passed"), (&format!("{rid}.2"), "passed"), (&format!("{rid}.3"), "passed")]));
+    let (_, m) = e.state().unwrap().for_each_manifest(&rid, "run-items").unwrap().unwrap();
+    let m: J = serde_json::from_str(&m).unwrap();
+    assert_eq!(m["items"], json!([{"key": "k0"}, {"key": "k1"}, {"key": "k2"}]));
+    // crash after for_each ran: unchanged resume passes without re-running items
+    let n = t.calls().len();
+    let s = e.state().unwrap();
+    s.update_step(&rid, "run-items", &[F::Status("running"), F::Finished(None)]).unwrap();
+    s.set_run(&rid, "running", "").unwrap();
+    assert_eq!(t.engine().execute(&rid).unwrap(), "passed");
+    assert_eq!(t.calls().len(), n);
+    // changed batch.json on resume fails for_each
+    let s = e.state().unwrap();
+    s.update_step(&rid, "run-items", &[F::Status("running"), F::Finished(None)]).unwrap();
+    s.set_run(&rid, "running", "").unwrap();
+    std::fs::write(t.runs.join(&rid).join("batch.json"), json!({"items": [{"key": "k1"}, {"key": "k0"}, {"key": "k2"}]}).to_string()).unwrap();
+    let e2 = t.engine();
+    assert_eq!(e2.execute(&rid).unwrap(), "failed");
+    let row = e2.state().unwrap().step(&rid, "run-items").unwrap();
+    assert_eq!(row.failure_class, "hard");
+    assert!(row.reason.contains("changed since the batch started (items [0, 1] differ"), "{}", row.reason);
+}
+
+#[test]
+fn for_each_stop_mode_failure_and_max_items() {
+    let t = T::new();
+    for_each_flows(&t, "stop", 1);
+    t.plan(json!({"work": {"outcome": "fail item_closed"}}));
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 3);
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    let kids: Vec<(String, String)> = e.state().unwrap().child_runs(&rid, "run-items").unwrap().into_iter().map(|r| (r.id, r.status)).collect();
+    assert_eq!(kids, st(&[(&format!("{rid}.1"), "failed"), (&format!("{rid}.2"), "skipped"), (&format!("{rid}.3"), "skipped")]));
+    assert_eq!(t.calls().len(), 1);
+    let text = std::fs::read_to_string(t.flows.join("batch.toml")).unwrap().replace("parallel = 1", "parallel = 1\nmax_items = 2");
+    std::fs::write(t.flows.join("batch.toml"), text).unwrap();
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 3);
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    let row = e.state().unwrap().step(&rid, "run-items").unwrap();
+    assert!(row.reason.contains("3 items exceed max_items = 2"));
+    assert!(e.state().unwrap().child_runs(&rid, "run-items").unwrap().is_empty());
+}
+
+#[test]
+fn for_each_empty_items_fail_unless_allow_empty() {
+    let t = T::new();
+    for_each_flows(&t, "continue", 2);
+    t.plan(json!({"*": {}}));
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 0);
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    let row = e.state().unwrap().step(&rid, "run-items").unwrap();
+    assert_eq!((row.failure_class.as_str(), row.reason.as_str()), ("hard", "for_each: no items"));
+    let text = std::fs::read_to_string(t.flows.join("batch.toml")).unwrap().replace("parallel = 2", "parallel = 2\nallow_empty = true");
+    std::fs::write(t.flows.join("batch.toml"), text).unwrap();
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 0);
+    assert_eq!(e.execute(&rid).unwrap(), "passed");
+    let row = e.state().unwrap().step(&rid, "run-items").unwrap();
+    assert_eq!(row.status, "passed");
+    assert!(e.state().unwrap().child_runs(&rid, "run-items").unwrap().is_empty());
+    assert!(t.calls().is_empty());
+    // allow_empty still fails a missing list (items_key absent) and still runs a non-empty one
+    let rid = e.start("batch", &[], None, None, None, None).unwrap();
+    std::fs::write(t.runs.join(&rid).join("batch.json"), json!({"other": []}).to_string()).unwrap();
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    let rid = start_batch(&t, &e, 2);
+    assert_eq!(e.execute(&rid).unwrap(), "passed");
+    assert_eq!(e.state().unwrap().child_runs(&rid, "run-items").unwrap().len(), 2);
+}
+
+#[test]
+fn resume_after_crash_skips_passed_steps_and_second_runner_is_refused() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[[steps]]\nid = \"b\"\nafter = [\"a\"]\n{AG}\n"));
+    t.plan(json!({"*": {}}));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    let s = e.state().unwrap();
+    s.ensure_step(&rid, "a").unwrap();
+    s.ensure_step(&rid, "b").unwrap();
+    s.update_step(&rid, "a", &[F::Status("passed"), F::Attempts(1)]).unwrap();
+    s.update_step(&rid, "b", &[F::Status("running")]).unwrap();
+    {
+        let _l = FileLock::acquire(&t.runs.join(&rid).join(".runner.lock")).unwrap();
+        assert!(matches!(e.execute(&rid), Err(Error::LockHeld(_))));
+    }
+    assert_eq!(t.engine().execute(&rid).unwrap(), "passed");
+    assert_eq!(t.steps_called(), ["b"]);
+}
+
+#[test]
+fn prompt_file_is_snapshotted_at_start() {
+    let t = T::new();
+    std::fs::create_dir_all(t.tmp.join("prompts")).unwrap();
+    let pf = t.tmp.join("prompts/task.md");
+    std::fs::write(&pf, "Frozen prompt for {{run_id}}\n").unwrap();
+    t.flow("f", "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nprompt_file = \"prompts/task.md\"\n");
+    t.plan(json!({"*": {}}));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    // Delete the original prompt_file after start; execute must use the snapshot.
+    std::fs::remove_file(&pf).unwrap();
+    assert_eq!(t.engine().execute(&rid).unwrap(), "passed");
+    assert_eq!(t.steps_called(), ["a"]);
+}
+
+#[test]
+fn abort_kills_running_agent_cleanup_runs_and_forced_resume_reruns_cleanup() {
+    let t = T::new();
+    t.flow("f", "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[[steps]]\nid = \"summary\"\nafter = [\"a\"]\nagent = \"ops\"\ncleanup = true\n");
+    t.plan(json!({"a": [{"sleep": 60}, {}], "summary": {"append": {"summary.txt": "x"}}}));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    let t0 = Instant::now();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < end && t.calls().is_empty() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            e.state().unwrap().request_abort(&rid).unwrap();
+        });
+        assert_eq!(e.execute(&rid).unwrap(), "aborted");
+    });
+    assert!(t0.elapsed() < Duration::from_secs(20));
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "skipped"), ("summary", "passed")]));
+    let e2 = t.engine();
+    assert!(e2.reopen_aborted(&rid).unwrap() >= 2);
+    assert_eq!(e2.execute(&rid).unwrap(), "passed");
+    assert_eq!(std::fs::read_to_string(t.runs.join(&rid).join("summary.txt")).unwrap(), "xx");
+    assert_eq!(t.steps_called(), ["a", "summary", "a", "summary"]);
+}
+
+#[test]
+fn resumed_session_that_is_gone_falls_back_to_fresh() {
+    let t = T::new();
+    t.flow("f", "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nthread = \"g\"\n[[steps]]\nid = \"b\"\nafter = [\"a\"]\nagent = \"worker\"\nthread = \"g\"\n");
+    t.plan(json!({"a": {}, "b": [{"outcome": "none", "exit": 1}, {}]}));
+    let (_e, _rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    let b: Vec<J> = t.calls().into_iter().filter(|c| c["step"] == "b").collect();
+    assert_eq!(b.iter().map(|x| x["resume"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(b[1]["prompt_has_role"], json!(true));
+}
+
+#[test]
+fn creating_run_is_refused_and_case_insensitive_ids() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[vars]\nx = \"1\"\n[[steps]]\nid = \"a\"\n{AG}\n"));
+    let e = t.engine();
+    e.state().unwrap().reserve_run("half", "f", &json!({"x": "A"}), &pstr(&t.runs.join("half")), None, None, None).unwrap();
+    assert!(matches!(e.execute("half"), Err(Error::NotReady(_))));
+    let x = vec![("x".to_string(), "A".to_string())];
+    assert_eq!(e.start("f", &x, None, None, None, Some("half")).unwrap(), "half");
+    t.plan(json!({"*": {}}));
+    assert_eq!(e.execute("half").unwrap(), "passed");
+    e.start("f", &x, None, None, None, Some("Demo")).unwrap();
+    assert!(matches!(e.start("f", &x, None, None, None, Some("demo")), Err(Error::Exists(m)) if m.contains("already exists")));
+}
+
+#[test]
+fn inherited_run_scoped_env_does_not_leak() {
+    let t = T::new();
+    let e = t.engine();
+    let env = e.env(&t.tmp, "r", "a", &[]);
+    assert!(!env.iter().any(|(k, _)| k == "FLOW_OUTCOME" || k == "FLOW_ITERATION"));
+    assert!(env.iter().any(|(k, v)| k == "FLOW_DONE" && Path::new(v).is_file()));
+}
+
+#[test]
+fn step_env_has_flowrun_exe() {
+    let t = T::new();
+    let e = t.engine();
+    for extra in [vec![], vec![("FLOW_OUTCOME", "x".to_string())]] {
+        let env = e.env(&t.tmp, "r", "a", &extra);
+        let v = &env.iter().find(|(k, _)| k == "FLOWRUN").expect("FLOWRUN in step env").1;
+        assert!(Path::new(v).is_file(), "{v}");
+        assert!(!v.contains('\\'), "forward slashes: {v}");
+        assert_eq!(Path::new(v).canonicalize().unwrap(), std::env::current_exe().unwrap().canonicalize().unwrap());
+    }
+}

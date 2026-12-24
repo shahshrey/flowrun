@@ -1,0 +1,39 @@
+flow = "review-loop"
+description = "Draft a short explainer on {{topic}} and revise it until an independent reviewer approves"
+
+[vars.topic]
+description = "What the explainer is about"
+required = true
+
+# A check loop: each pass runs substeps in order of `after`, then runs [steps.check].
+# If the check fails, the next pass runs with the check output sent as feedback.
+[[steps]]
+id = "write-and-review"
+title = "Write and review the explainer"
+
+[steps.check]
+command = ["checks/verdict_ok.py", "{{run_dir}}/verdict.json"]
+max_attempts = 3
+timeout = "30s"
+
+[[steps.substeps]]
+id = "write"
+title = "Write (or revise) the explainer"
+agent = "writer"
+# Same thread: every pass resumes the writer's previous conversation.
+thread = "explainer"
+prompt = """
+Write a 150-250 word explainer on {{topic}} for a newcomer into $RUN_DIR/explainer.md.
+If $RUN_DIR/verdict.json exists, a reviewer rejected the previous version: fix every issue it lists.
+"""
+
+[[steps.substeps]]
+id = "review"
+title = "Independent review"
+after = ["write"]
+agent = "reviewer"
+# No thread: a fresh session, so the reviewer never sees the writer's context.
+prompt = """
+Review $RUN_DIR/explainer.md: accurate, 150-250 words, understandable without prior knowledge.
+Write $RUN_DIR/verdict.json as {"ok": true} or {"ok": false, "issues": ["...", "..."]}.
+"""
