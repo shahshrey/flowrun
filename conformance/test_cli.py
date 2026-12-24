@@ -1381,7 +1381,7 @@ class SessionsEnv(Base):
         self.assertIn("provider must be one of", p.stderr)
         (self.home / "flowrun.toml").unlink()
 
-    def test_v05_init_status_json_timings_logs_and_decoupled_status(self):
+    def test_init_status_json_timings_logs_and_decoupled_status(self):
         # 1. flowrun init scaffolds a working workspace
         init_dir = self.home / "scaffolded"
         p = self.cli("init", str(init_dir))
@@ -1393,17 +1393,17 @@ class SessionsEnv(Base):
 
         # 2. status --json, status --timings, and logs work (even if agents.toml is missing!)
         self.flow("s", f'flow = "s"\n[[steps]]\nid = "a"\n{AGENT}\n')
-        self.start("s", "v05-run")
-        pj = self.cli("status", "v05-run", "--json")
+        self.start("s", "st-run")
+        pj = self.cli("status", "st-run", "--json")
         self.assertEqual(pj.returncode, 0, pj.out)
         data = json.loads(pj.stdout)
-        self.assertEqual((data["id"], data["status"]), ("v05-run", "passed"))
+        self.assertEqual((data["id"], data["status"]), ("st-run", "passed"))
         self.assertEqual(len(data["steps"]), 1)
         self.assertIsNotNone(data["steps"][0]["duration_s"])
-        pt = self.cli("status", "v05-run", "--timings")
+        pt = self.cli("status", "st-run", "--timings")
         self.assertEqual(pt.returncode, 0, pt.out)
         self.assertIn("elapsed=", pt.stdout)
-        pl = self.cli("logs", "v05-run", "a")
+        pl = self.cli("logs", "st-run", "a")
         self.assertEqual(pl.returncode, 0, pl.out)
         self.assertIn("a.1.log", pl.stdout)
 
@@ -1412,8 +1412,8 @@ class SessionsEnv(Base):
         saved = ag.read_text(encoding="utf-8")
         try:
             ag.unlink()
-            self.assertEqual(self.cli("status", "v05-run").returncode, 0)
-            self.assertEqual(self.cli("events", "v05-run").returncode, 0)
+            self.assertEqual(self.cli("status", "st-run").returncode, 0)
+            self.assertEqual(self.cli("events", "st-run").returncode, 0)
         finally:
             ag.write_text(saved, encoding="utf-8")
 

@@ -17,15 +17,45 @@ context, `run` command steps, flat `check` scripts with retries and feedback, ch
 support, strict flow loading, resume after a crash, abort, Windows Job Object process containment
 (fail closed), detached runs.
 
-## Build
+## Install
+
+Download a binary from the [latest release](https://github.com/shahshrey/flowrun/releases/latest),
+or use the commands below. `SHA256SUMS.txt` in each release has the checksums.
+
+**Linux and macOS** (installs to `~/.local/bin`, which must be on your `PATH`):
 
 ```bash
-git clone https://github.com/shahshrey/flowrun
-cd flowrun
-cargo build --release   # -> target/release/flowrun (flowrun.exe on Windows)
+os=$(uname -s | sed 's/Darwin/macos/; s/Linux/linux/')
+arch=$(uname -m | sed 's/arm64/aarch64/')
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/shahshrey/flowrun/releases/latest/download/flowrun-$os-$arch.tar.gz" |
+  tar -xz -C ~/.local/bin --strip-components=1 "flowrun-$os-$arch/flowrun"
+flowrun --version
 ```
 
 On Linux, install the SQLite runtime library if it is missing (`libsqlite3-0` on Debian/Ubuntu).
+
+**Windows** (PowerShell; installs to `%LOCALAPPDATA%\Programs\flowrun`):
+
+```powershell
+$zip = "$env:TEMP\flowrun.zip"
+Invoke-WebRequest https://github.com/shahshrey/flowrun/releases/latest/download/flowrun-windows-x86_64.zip -OutFile $zip
+Expand-Archive $zip "$env:TEMP\flowrun" -Force
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\flowrun" | Out-Null
+Copy-Item "$env:TEMP\flowrun\flowrun-windows-x86_64\flowrun.exe" "$env:LOCALAPPDATA\Programs\flowrun"
+& "$env:LOCALAPPDATA\Programs\flowrun\flowrun.exe" --version
+```
+
+Add that folder to your `PATH` to run `flowrun` from anywhere.
+
+The binaries are not code-signed. If you download with a browser, Windows SmartScreen or macOS
+Gatekeeper can show a warning.
+
+**From source** (needs [Rust](https://rustup.rs)):
+
+```bash
+cargo install --locked --git https://github.com/shahshrey/flowrun
+```
 
 ## Quick start
 
