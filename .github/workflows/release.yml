@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 45
     env:
       # Windows: link the C runtime in, so no Visual C++ redistributable is needed.
-      RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
