@@ -38,12 +38,12 @@ On Linux, install the SQLite runtime library if it is missing (`libsqlite3-0` on
 **Windows** (PowerShell; installs to `%LOCALAPPDATA%\Programs\flowrun`):
 
 ```powershell
+$dir = "$env:LOCALAPPDATA\Programs\flowrun"
 $zip = "$env:TEMP\flowrun.zip"
-Invoke-WebRequest https://github.com/shahshrey/flowrun/releases/latest/download/flowrun-windows-x86_64.zip -OutFile $zip
-Expand-Archive $zip "$env:TEMP\flowrun" -Force
-New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\flowrun" | Out-Null
-Copy-Item "$env:TEMP\flowrun\flowrun-windows-x86_64\flowrun.exe" "$env:LOCALAPPDATA\Programs\flowrun"
-& "$env:LOCALAPPDATA\Programs\flowrun\flowrun.exe" --version
+New-Item -ItemType Directory -Force $dir | Out-Null
+Invoke-WebRequest -UseBasicParsing https://github.com/shahshrey/flowrun/releases/latest/download/flowrun-windows-x86_64.zip -OutFile $zip
+& "$env:SystemRoot\System32\tar.exe" -xf $zip -C $dir --strip-components=1
+& "$dir\flowrun.exe" --version
 ```
 
 Add that folder to your `PATH` to run `flowrun` from anywhere.
