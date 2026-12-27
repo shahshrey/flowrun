@@ -176,6 +176,9 @@ agent = "checker"
     assert_eq!(w[1]["prompt_has_role"], json!(false));
     let r: Vec<&J> = c.iter().filter(|x| x["step"] == "questions/review").collect();
     assert_ne!(r[0]["session"], r[1]["session"]);
+    // Only the loop's first step gets the failed check's output: the reviewer stays independent.
+    assert!(w[2]["feedback"].as_str().unwrap().contains("fix Q3"));
+    assert_eq!(r[1]["feedback"], json!(""), "the reviewer must not see the previous verdict");
     assert_eq!(e.state().unwrap().step(&rid, "questions").unwrap().attempts, 2);
 }
 

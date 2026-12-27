@@ -6,7 +6,8 @@ description = "What the explainer is about"
 required = true
 
 # A check loop: each pass runs substeps in order of `after`, then runs [steps.check].
-# If the check fails, the next pass runs with the check output sent as feedback.
+# If the check fails, the next pass sends the check output to the first step only (`write`),
+# so the reviewer never sees the previous verdict.
 [[steps]]
 id = "write-and-review"
 title = "Write and review the explainer"

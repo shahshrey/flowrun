@@ -129,7 +129,7 @@ Key step fields:
 - Command step: `[steps.run]` with `command = [...]`, `timeout = "1m"`, `retry_codes = [75]`
 - Check: `[steps.check]` with `command = [...]`, `max_attempts = 2`, `timeout = "30s"`
 - Retry: `[steps.retry]` with `max_attempts = 2`, `on_fail = "fail" | "continue"`, `backoff = "2s"` (optional exponential backoff)
-- Loop: `[[steps.substeps]]` + `[steps.check]`
+- Loop: `[[steps.substeps]]` + `[steps.check]`. When the check fails, its output goes to the loop's first steps (those without `after`); later steps, such as a reviewer, start without it
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`
 - Group + cleanup: `kind = "group"`, `group = "<group id>"`, `on_fail = "stop_group"`, `cleanup = "<group id>"` (or `cleanup = true` for flow-level cleanup)
 

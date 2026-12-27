@@ -682,6 +682,8 @@ impl Engine {
                     let tx = tx.clone();
                     let sid = s.id.clone();
                     let step: &Step = by_id[s.id.as_str()];
+                    // Loop feedback goes to the first steps only, so a later reviewer judges afresh.
+                    let feedback = if s.after.is_empty() { feedback } else { "" };
                     std::thread::Builder::new()
                         .name(format!("flow-{}", tail(rid, 4)))
                         .spawn_scoped(sc, move || {

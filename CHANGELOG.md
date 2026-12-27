@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: in a loop, a failed check's output was also sent to later steps, so an independent reviewer was told to "fix" the previous verdict. Only the loop's first steps get it now.
+
 ## 0.1.0
 
 First public release.
