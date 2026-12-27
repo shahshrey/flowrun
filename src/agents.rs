@@ -330,7 +330,8 @@ const POWERSHELL: &str = "- Shell: PowerShell. Where the step says $NAME, write 
   Exit code 1 without output means a syntax error: nothing ran, so fix the command and run it again.\n";
 
 /// Sent once, in the same conversation, to an agent that ended without recording a result.
-const REMINDER: &str = "You ended without recording a result, so the step does not count yet. If work is missing, finish it now.
+const REMINDER: &str = "You ended without recording a result. Your last command probably failed, and then nothing in it ran.
+First check that your work is really there (for example, read the file you had to write) and redo what is missing.
 Then run this as your last action, in its own command:
     \"$FLOWRUN\" done pass
 If the step did not succeed, use one of these instead:
