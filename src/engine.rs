@@ -1130,7 +1130,7 @@ impl Engine {
             }
             let r = res.as_ref().unwrap();
             st.event_j(rid, Some(path), "agent_exit",
-                       &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
+                       &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "effort": spec.effort, "context": spec.context, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
             if !grp.is_empty() && r.rc == 0 {
                 if let Some(id) = r.session_id.as_deref().filter(|x| !x.is_empty()) {
                     st.save_session(rid, &spec.name, &grp, &spec.provider, id)?;

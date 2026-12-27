@@ -4,6 +4,7 @@
 #
 #   provider      claude (default) | codex | copilot | command
 #   model, effort passed to the CLI (--model, --effort / -c model_reasoning_effort=... / --reasoning-effort)
+#   context       "long" asks for the largest context window, "default" for the normal one
 #   max_parallel  how many steps may run this agent at the same time (per runner)
 #   timeout_s     kills a stuck agent (its whole process tree)
 #   max_budget_usd  claude only: --max-budget-usd per call (0 = unset)

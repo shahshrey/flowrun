@@ -33,6 +33,16 @@ pub fn check_provider_policy(provider: &str, _environ: Option<&HashMap<String, S
     Ok(())
 }
 
+pub fn check_context(v: &str, w: &str) -> R<()> {
+    if v != "default" && v != "long" {
+        return Err(Error::Flow(format!("{w}: context must be default or long, got {}", repr(v))));
+    }
+    Ok(())
+}
+
+/// Codex takes a token count and lowers it to the model's own maximum.
+const CODEX_LONG_CONTEXT: i64 = 9_000_000;
+
 #[derive(Debug, Clone)]
 pub struct AgentSpec {
     pub name: String,
@@ -42,6 +52,8 @@ pub struct AgentSpec {
     pub role: String,
     pub model: String,
     pub effort: String,
+    /// "" (the CLI decides), "default" or "long".
+    pub context: String,
     pub max_parallel: i64,
     pub timeout: f64,
     pub max_budget_usd: f64,
@@ -59,6 +71,7 @@ impl AgentSpec {
             role: role.into(),
             model: String::new(),
             effort: String::new(),
+            context: String::new(),
             max_parallel: 2,
             timeout: 3600.0,
             max_budget_usd: 0.0,
@@ -167,6 +180,10 @@ pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_o
             if max_parallel < 1 {
                 return Err(Error::Other(format!("agent {name}: max_parallel must be at least 1, got {max_parallel}")));
             }
+            let context = pick("context");
+            if !context.is_empty() {
+                check_context(&context, &format!("agent {name}"))?;
+            }
             out.push(AgentSpec {
                 name: name.clone(),
                 provider: provider.clone(),
@@ -174,6 +191,7 @@ pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_o
                 role: pyfmt::universal_newlines(role),
                 model: pick("model"),
                 effort: pick("effort"),
+                context,
                 max_parallel,
                 timeout: tnum(merged.get("timeout_s"), 3600.0)?,
                 max_budget_usd: budget,
@@ -220,13 +238,17 @@ pub fn for_step(spec: &AgentSpec, cli: &crate::flow::Cli, project: Option<&str>,
         let empty = toml::Table::new();
         let t = providers.get(wanted).and_then(|v| v.as_table()).unwrap_or(&empty);
         let text = |k: &str| t.get(k).map(crate::flow::tstr).unwrap_or_default();
-        (out.provider, out.model, out.effort, out.extra_args) = (wanted.to_string(), text("model"), text("effort"), str_list(t.get("args")));
+        (out.provider, out.model, out.effort, out.context) = (wanted.to_string(), text("model"), text("effort"), text("context"));
+        out.extra_args = str_list(t.get("args"));
     }
     if let Some(m) = &cli.model {
         out.model = m.clone();
     }
     if let Some(e) = &cli.effort {
         out.effort = e.clone();
+    }
+    if let Some(c) = &cli.context {
+        out.context = c.clone();
     }
     out
 }
@@ -779,7 +801,8 @@ pub fn agent_command(spec: &AgentSpec, prompt: &str, session_id: &str, resume: b
                                         "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"].iter().map(|s| s.to_string()).collect();
             cmd.extend([if resume { "--resume" } else { "--session-id" }.to_string(), session_id.to_string()]);
             if !spec.model.is_empty() {
-                cmd.extend(["--model".into(), spec.model.clone()]);
+                let long = spec.context == "long" && !spec.model.ends_with("[1m]");
+                cmd.extend(["--model".into(), format!("{}{}", spec.model, if long { "[1m]" } else { "" })]);
             }
             if !spec.effort.is_empty() {
                 cmd.extend(["--effort".into(), spec.effort.clone()]);
@@ -806,6 +829,9 @@ pub fn agent_command(spec: &AgentSpec, prompt: &str, session_id: &str, resume: b
             if !spec.effort.is_empty() {
                 cmd.extend(["-c".into(), format!("model_reasoning_effort={}", spec.effort)]);
             }
+            if spec.context == "long" {
+                cmd.extend(["-c".into(), format!("model_context_window={CODEX_LONG_CONTEXT}")]);
+            }
             cmd.extend(spec.extra_args.iter().cloned());
             if resume {
                 cmd.push(session_id.to_string());
@@ -821,6 +847,9 @@ pub fn agent_command(spec: &AgentSpec, prompt: &str, session_id: &str, resume: b
             }
             if !spec.effort.is_empty() {
                 cmd.extend(["--reasoning-effort".into(), spec.effort.clone()]);
+            }
+            if !spec.context.is_empty() {
+                cmd.extend(["--context".into(), if spec.context == "long" { "long_context" } else { "default" }.into()]);
             }
             cmd.extend(spec.extra_args.iter().cloned());
             let shim = is_shim(&resolve_exe("copilot", std::env::var("PATH").ok().as_deref()));
@@ -969,7 +998,7 @@ mod tests {
         // Switching from claude -> codex picks [providers.codex] model/effort, not claude's default model.
         // a step's own CLI and model
         let provs = load_providers(&d).unwrap();
-        let cli = |p: &str, m: &str| crate::flow::Cli { provider: Some(p.to_string()).filter(|x| !x.is_empty()), model: Some(m.to_string()).filter(|x| !x.is_empty()), effort: None };
+        let cli = |p: &str, m: &str| crate::flow::Cli { provider: Some(p.to_string()).filter(|x| !x.is_empty()), model: Some(m.to_string()).filter(|x| !x.is_empty()), ..Default::default() };
         let base = load_agents(&d, None, None).unwrap().remove(0);
         let pm = |s: &AgentSpec| (s.provider.clone(), s.model.clone(), s.effort.clone());
         let is = |p: &str, m: &str, e: &str| (p.to_string(), m.to_string(), e.to_string());
@@ -977,6 +1006,18 @@ mod tests {
         assert_eq!(pm(&for_step(&base, &cli("", "mine"), None, false, &provs)), is("claude", "mine", ""));
         assert_eq!(pm(&for_step(&base, &cli("codex", ""), None, false, &provs)), is("codex", "codex-model", "high"));
         assert_eq!(pm(&for_step(&base, &cli("copilot", "mine"), None, false, &provs)), is("copilot", "mine", "medium"));
+        // one word for a long context, three ways to ask for it
+        let args = |p: &str, m: &str, c: &str| {
+            let mut s = AgentSpec::new("a", p, "r");
+            (s.model, s.context) = (m.into(), c.into());
+            agent_command(&s, "p", "sid", false, &d.join("p.md")).unwrap().0.join(" ")
+        };
+        assert!(args("claude", "m", "long").contains("--model m[1m]"));
+        assert!(!args("claude", "m[1m]", "long").contains("[1m][1m]"));
+        assert!(args("codex", "", "long").contains("-c model_context_window="));
+        assert!(!args("codex", "", "default").contains("model_context_window"));
+        assert!(args("copilot", "", "long").contains("--context long_context"));
+        assert!(args("copilot", "", "default").contains("--context default"));
         // forced to codex: only a model written for codex survives
         let forced = load_agents(&d, Some("codex"), None).unwrap().remove(0);
         assert_eq!(pm(&for_step(&forced, &cli("copilot", "mine"), None, true, &provs)), is("codex", "codex-model", "high"));

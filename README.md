@@ -116,7 +116,9 @@ Key step fields:
 - Top-level: `flow`, `description`, `context_file = "prompts/context.md"` (optional shared context prepended to every agent step and snapshotted into `prompts.json`)
 - `id`, `title`, `after = ["step-id"]`, `timeout = "10m"`
 - Agent step: `agent = "writer"`, `thread = "name"` (optional shared serialized conversation), `prompt = "..."` or `prompt_file = "prompts/write.md"`
-- CLI and model: `provider = "codex"`, `model = "<model id>"` and `effort = "high"` on an agent step, or in `[steps.check]` for its reviewer. Each is optional; what you leave out comes from `agents.toml`. Steps that share a `thread` must use the same provider
+- CLI and model: `provider = "codex"`, `model = "<model id>"`, `effort = "high"` and `context = "long"` on an agent step, or in `[steps.check]` for its reviewer. Each is optional; what you leave out comes from `agents.toml`. Steps that share a `thread` must use the same provider
+  - `effort` goes to the CLI as you write it. Each CLI and model has its own levels, for example `low`, `medium`, `high`, `xhigh`, `max`
+  - `context` is `"long"` or `"default"`. For Claude, `"long"` adds `[1m]` to the `model` you set; without a `model` it changes nothing
 - Command step: `[steps.run]` with `command = [...]`, `timeout = "1m"`, `retry_codes = [75]`
 - Check: `[steps.check]` decides if the step really passed. The agent sees the check before it starts
   - `command = [...]`: a script that must exit 0. Exit 75 means "could not check"

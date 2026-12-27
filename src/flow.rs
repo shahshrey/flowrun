@@ -15,10 +15,10 @@ const STEP_KEYS: &[&str] = &[
     "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
     "group", "on_fail", "finally",
     "check", "retry", "run", "for_each", "loop", "timeout", "when", "outputs", "decide",
-    "provider", "model", "effort",
+    "provider", "model", "effort", "context",
 ];
 const CHECK_KEYS: &[&str] = &["command", "question", "input", "text", "min_probability", "agent", "prompt",
-    "provider", "model", "effort", "max_attempts", "timeout"];
+    "provider", "model", "effort", "context", "max_attempts", "timeout"];
 const DECIDE_KEYS: &[&str] = &["question", "input", "text", "choices"];
 const RETRY_KEYS: &[&str] = &["max_attempts", "on_exhausted", "backoff"];
 const FOR_EACH_KEYS: &[&str] = &[
@@ -116,11 +116,15 @@ pub struct Cli {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub context: Option<String>,
 }
 
 impl Cli {
     fn parse(t: &Table, w: &str) -> R<Cli> {
-        let c = Cli { provider: opt_str(t, "provider", w)?, model: opt_str(t, "model", w)?, effort: opt_str(t, "effort", w)? };
+        let c = Cli { provider: opt_str(t, "provider", w)?, model: opt_str(t, "model", w)?, effort: opt_str(t, "effort", w)?, context: opt_str(t, "context", w)? };
+        if let Some(x) = &c.context {
+            crate::agents::check_context(x, w)?;
+        }
         match &c.provider {
             Some(p) if !crate::agents::PROVIDERS.contains(&p.as_str()) =>
                 ferr(format!("{w}: provider must be one of {}, got {}", crate::agents::PROVIDERS.join(", "), repr(p))),
@@ -128,7 +132,7 @@ impl Cli {
         }
     }
     pub fn text(&self) -> String {
-        [("provider", &self.provider), ("model", &self.model), ("effort", &self.effort)].iter()
+        [("provider", &self.provider), ("model", &self.model), ("effort", &self.effort), ("context", &self.context)].iter()
             .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join(" ")
     }
 }
@@ -736,7 +740,7 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         }
         let cli = Cli::parse(c, &cw)?;
         if agent.is_none() && cli != Cli::default() {
-            return ferr(format!("{w}: check.provider, model and effort need check.agent"));
+            return ferr(format!("{w}: check.provider, model, effort and context need check.agent"));
         }
         st.check = Some(Check {
             command,
@@ -871,7 +875,7 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         return ferr(format!("{w}: {} step must not set agent", k.name()));
     }
     if k != Kind::Agent && st.cli != Cli::default() {
-        return ferr(format!("{w}: {} step must not set provider, model or effort", k.name()));
+        return ferr(format!("{w}: {} step must not set provider, model, effort or context", k.name()));
     }
     if k != Kind::Agent && (has_prompt || st.thread().is_some()) {
         return ferr(format!("{w}: {} step must not set prompt, prompt_file, or thread", k.name()));
@@ -1262,9 +1266,10 @@ agent = "worker"
         let unset = try_load(&cl.replace("EXTRA", "agent = \"worker\"\nmodel = \"{{m}}\""), &[]).unwrap();
         assert_eq!(unset.steps[1].cli, Cli::default(), "an empty var means: not set");
         for (extra, msg) in [
+            ("agent = \"worker\"\ncontext = \"huge\"", "context must be default or long, got 'huge'"),
             ("agent = \"worker\"\nprovider = \"nope\"", "provider must be one of claude, codex"),
             ("agent = \"worker\"\nthread = \"t\"", "share thread 't' but set different providers"),
-            ("model = \"x\"\n[steps.run]\ncommand = [\"x\"]", "run step must not set provider, model or effort"),
+            ("model = \"x\"\n[steps.run]\ncommand = [\"x\"]", "run step must not set provider, model, effort or context"),
             ("agent = \"worker\"\n[steps.check]\ncommand = [\"x\"]\nmodel = \"x\"", "need check.agent"),
         ] {
             let m = err_of(&cl.replace("EXTRA", extra), &[]);

@@ -862,7 +862,7 @@ class Starter(Base):
         d = self.home / "starter"
         self.assertEqual(self.cli("init", str(d)).returncode, 0)
         for f in (d / "agents" / "agents.toml", Path(__file__).parents[1] / "agents" / "agents.toml"):
-            live = [l for l in f.read_text(encoding="utf-8").splitlines() if l.strip().startswith(("model", "effort"))]
+            live = [l for l in f.read_text(encoding="utf-8").splitlines() if l.strip().startswith(("model", "effort", "context"))]
             self.assertEqual(live, [], str(f))
 
 
