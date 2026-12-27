@@ -37,6 +37,8 @@ pub fn check_provider_policy(provider: &str, _environ: Option<&HashMap<String, S
 pub struct AgentSpec {
     pub name: String,
     pub provider: String,
+    /// What agents.toml says, before --provider, FLOW_PROVIDER or flowrun.toml.
+    pub configured_provider: String,
     pub role: String,
     pub model: String,
     pub effort: String,
@@ -53,6 +55,7 @@ impl AgentSpec {
         AgentSpec {
             name: name.into(),
             provider: provider.into(),
+            configured_provider: provider.into(),
             role: role.into(),
             model: String::new(),
             effort: String::new(),
@@ -167,6 +170,7 @@ pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_o
             out.push(AgentSpec {
                 name: name.clone(),
                 provider: provider.clone(),
+                configured_provider: configured_provider.clone(),
                 role: pyfmt::universal_newlines(role),
                 model: pick("model"),
                 effort: pick("effort"),
@@ -202,6 +206,37 @@ pub const PROTOCOL: &str = "## How this step works (flowrun)
 - You decide which files the step needs. Do not make unrelated changes.
 - Never run wide filesystem searches (find /, find ~, a whole drive); use the paths the step gives.
 ";
+
+/// The agent as one step runs it. `project` is flowrun.toml's provider. When --provider or
+/// FLOW_PROVIDER forces a CLI (`forced`), a model written for another CLI is dropped.
+pub fn for_step(spec: &AgentSpec, cli: &crate::flow::Cli, project: Option<&str>, forced: bool, providers: &toml::Table) -> AgentSpec {
+    let unforced = if forced { project.unwrap_or(&spec.configured_provider) } else { &spec.provider };
+    let wanted = cli.provider.as_deref().unwrap_or(unforced);
+    let mut out = spec.clone();
+    if wanted != spec.provider {
+        if forced {
+            return out;
+        }
+        let empty = toml::Table::new();
+        let t = providers.get(wanted).and_then(|v| v.as_table()).unwrap_or(&empty);
+        let text = |k: &str| t.get(k).map(crate::flow::tstr).unwrap_or_default();
+        (out.provider, out.model, out.effort, out.extra_args) = (wanted.to_string(), text("model"), text("effort"), str_list(t.get("args")));
+    }
+    if let Some(m) = &cli.model {
+        out.model = m.clone();
+    }
+    if let Some(e) = &cli.effort {
+        out.effort = e.clone();
+    }
+    out
+}
+
+/// agents.toml `[providers]`, for steps that choose their own CLI.
+pub fn load_providers(agents_dir: &Path) -> R<toml::Table> {
+    let p = agents_dir.join("agents.toml");
+    let cfg: toml::Table = toml::from_str(&std::fs::read_to_string(&p)?).map_err(|e| Error::Other(format!("{}: {e}", p.display())))?;
+    Ok(cfg.get("providers").and_then(|v| v.as_table()).cloned().unwrap_or_default())
+}
 
 /// agents.toml `[decisions]`: who answers decision questions. `--provider` does not change it.
 #[derive(Debug, Clone)]
@@ -932,6 +967,22 @@ mod tests {
         std::fs::write(d.join("writer.md"), "# writer\n").unwrap();
 
         // Switching from claude -> codex picks [providers.codex] model/effort, not claude's default model.
+        // a step's own CLI and model
+        let provs = load_providers(&d).unwrap();
+        let cli = |p: &str, m: &str| crate::flow::Cli { provider: Some(p.to_string()).filter(|x| !x.is_empty()), model: Some(m.to_string()).filter(|x| !x.is_empty()), effort: None };
+        let base = load_agents(&d, None, None).unwrap().remove(0);
+        let pm = |s: &AgentSpec| (s.provider.clone(), s.model.clone(), s.effort.clone());
+        let is = |p: &str, m: &str, e: &str| (p.to_string(), m.to_string(), e.to_string());
+        assert_eq!(pm(&for_step(&base, &cli("", ""), None, false, &provs)), is("claude", "claude-model", ""));
+        assert_eq!(pm(&for_step(&base, &cli("", "mine"), None, false, &provs)), is("claude", "mine", ""));
+        assert_eq!(pm(&for_step(&base, &cli("codex", ""), None, false, &provs)), is("codex", "codex-model", "high"));
+        assert_eq!(pm(&for_step(&base, &cli("copilot", "mine"), None, false, &provs)), is("copilot", "mine", "medium"));
+        // forced to codex: only a model written for codex survives
+        let forced = load_agents(&d, Some("codex"), None).unwrap().remove(0);
+        assert_eq!(pm(&for_step(&forced, &cli("copilot", "mine"), None, true, &provs)), is("codex", "codex-model", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("", "mine"), None, true, &provs)), is("codex", "codex-model", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("codex", "mine"), None, true, &provs)), is("codex", "mine", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("", "mine"), Some("codex"), true, &provs)), is("codex", "mine", "high"));
         // decisions: Copilot without a model unless one is set
         let dec = load_decider(&d).unwrap();
         let (cmd, stdin) = decision_command(&dec, "Is it?", &[], "text");

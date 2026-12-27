@@ -74,7 +74,9 @@ fn config(provider: Option<&str>) -> Result<Config, Error> {
         c.python = hc.python.clone();
     }
     c.home_cfg = hc;
-    c.provider_override = provider.map(str::to_string).or_else(|| envv("FLOW_PROVIDER")).or_else(|| c.home_cfg.provider.clone());
+    let forced = provider.map(str::to_string).or_else(|| envv("FLOW_PROVIDER"));
+    c.provider_forced = forced.is_some();
+    c.provider_override = forced.or_else(|| c.home_cfg.provider.clone());
     if let Some(raw) = envv("FLOW_AGENT_COMMAND") {
         let v: Vec<String> = serde_json::from_str(&raw).map_err(|e| Error::Other(format!("FLOW_AGENT_COMMAND: {e}")))?;
         c.command_override = Some(v);
@@ -290,6 +292,9 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
         if let Some(a) = s.agent() {
             bits.push(format!("agent={a}"));
         }
+        if s.cli != flow::Cli::default() {
+            bits.push(s.cli.text());
+        }
         if let Some(t) = s.thread() {
             bits.push(format!("thread={t}"));
         }
@@ -304,7 +309,7 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
         }
         if let Some(c) = &s.check {
             let script = (!c.command.is_empty()).then(|| short_cmd(&c.command));
-            let by: Vec<String> = script.into_iter().chain(c.question.iter().map(|_| "question".to_string())).chain(c.agent.iter().map(|a| format!("agent:{a}"))).collect();
+            let by: Vec<String> = script.into_iter().chain(c.question.iter().map(|_| "question".to_string())).chain(c.agent.iter().map(|a| format!("agent:{a} {}", c.cli.text()).trim_end().to_string())).collect();
             bits.push(format!("check={} (x{})", by.join(" + "), c.max_attempts));
         }
         if let Some(c) = &s.when {

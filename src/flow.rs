@@ -15,8 +15,10 @@ const STEP_KEYS: &[&str] = &[
     "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
     "group", "on_fail", "finally",
     "check", "retry", "run", "for_each", "loop", "timeout", "when", "outputs", "decide",
+    "provider", "model", "effort",
 ];
-const CHECK_KEYS: &[&str] = &["command", "question", "input", "text", "min_probability", "agent", "prompt", "max_attempts", "timeout"];
+const CHECK_KEYS: &[&str] = &["command", "question", "input", "text", "min_probability", "agent", "prompt",
+    "provider", "model", "effort", "max_attempts", "timeout"];
 const DECIDE_KEYS: &[&str] = &["question", "input", "text", "choices"];
 const RETRY_KEYS: &[&str] = &["max_attempts", "on_exhausted", "backoff"];
 const FOR_EACH_KEYS: &[&str] = &[
@@ -108,6 +110,29 @@ pub fn parse_duration(v: Option<&T>, default: f64) -> R<f64> {
     })
 }
 
+/// Which CLI and model run this step, where it differs from the agent's own settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cli {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl Cli {
+    fn parse(t: &Table, w: &str) -> R<Cli> {
+        let c = Cli { provider: opt_str(t, "provider", w)?, model: opt_str(t, "model", w)?, effort: opt_str(t, "effort", w)? };
+        match &c.provider {
+            Some(p) if !crate::agents::PROVIDERS.contains(&p.as_str()) =>
+                ferr(format!("{w}: provider must be one of {}, got {}", crate::agents::PROVIDERS.join(", "), repr(p))),
+            _ => Ok(c),
+        }
+    }
+    pub fn text(&self) -> String {
+        [("provider", &self.provider), ("model", &self.model), ("effort", &self.effort)].iter()
+            .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}"))).collect::<Vec<_>>().join(" ")
+    }
+}
+
 /// One question for a decision model: yes/no, or one of `choices`.
 #[derive(Debug, Clone)]
 pub struct Question {
@@ -160,6 +185,7 @@ pub struct Check {
     /// Independent reviewer: a fresh session of this agent judges the step against `prompt`.
     pub agent: Option<String>,
     pub prompt: String,
+    pub cli: Cli,
     pub max_attempts: i64,
     pub timeout: Option<f64>,
 }
@@ -291,6 +317,7 @@ pub struct Step {
     pub title: String,
     pub after: Vec<String>,
     pub agent: Option<String>,
+    pub cli: Cli,
     pub thread: Option<String>,
     pub prompt: String,
     pub group: Option<String>,
@@ -633,6 +660,7 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         title: d.get("title").map(tstr).unwrap_or_else(|| sid.clone()),
         after,
         agent,
+        cli: Cli::parse(&d, &w)?,
         thread,
         prompt,
         group,
@@ -706,12 +734,17 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         if agent.is_some() == prompt.is_empty() {
             return ferr(format!("{w}: check.agent and check.prompt (what the reviewer judges) go together"));
         }
+        let cli = Cli::parse(c, &cw)?;
+        if agent.is_none() && cli != Cli::default() {
+            return ferr(format!("{w}: check.provider, model and effort need check.agent"));
+        }
         st.check = Some(Check {
             command,
             question,
             min_probability,
             agent,
             prompt,
+            cli,
             max_attempts: c.get("max_attempts").map(py_int).transpose()?.unwrap_or(1),
             timeout: c.get("timeout").map(|t| parse_duration(Some(t), 0.0)).transpose()?,
         });
@@ -837,6 +870,9 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     if k != Kind::Agent && st.agent().is_some() {
         return ferr(format!("{w}: {} step must not set agent", k.name()));
     }
+    if k != Kind::Agent && st.cli != Cli::default() {
+        return ferr(format!("{w}: {} step must not set provider, model or effort", k.name()));
+    }
     if k != Kind::Agent && (has_prompt || st.thread().is_some()) {
         return ferr(format!("{w}: {} step must not set prompt, prompt_file, or thread", k.name()));
     }
@@ -898,6 +934,21 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
     Ok(())
 }
 
+/// One CLI cannot continue another CLI's conversation.
+fn check_threads<'a>(steps: &'a [Step], where_: &str, seen: &mut HashMap<(&'a str, &'a str), &'a Step>) -> R<()> {
+    for s in steps {
+        if let (Some(a), Some(t)) = (s.agent(), s.thread()) {
+            let first = *seen.entry((a, t)).or_insert(s);
+            if first.cli.provider != s.cli.provider {
+                return ferr(format!("{where_}: steps {} and {} share thread {} but set different providers; a conversation cannot move to another CLI",
+                                    first.id, s.id, repr(t)));
+            }
+        }
+        check_threads(&s.loop_steps, where_, seen)?;
+    }
+    Ok(())
+}
+
 type Scope = HashMap<String, Vec<(String, OutType)>>;
 
 /// Each `{{steps.<id>.<output>}}` must name a declared output of a step that is sure to be settled:
@@ -931,8 +982,8 @@ fn check_refs(steps: &[Step], where_: &str, outer: &Scope) -> R<()> {
         for t in copy.texts_mut() {
             render_refs(t, &mut |id, name| find(id, name).map(|_| String::new()))?;
         }
-        for t in s.agent.iter().chain(&s.thread).chain(s.for_each.iter().map(|f| &f.flow)) {
-            render_refs(t, &mut |id, name| ferr(format!("{w}: {{{{steps.{id}.{name}}}}} cannot be used in agent, thread or for_each.flow")))?;
+        for t in s.agent.iter().chain(&s.thread).chain(&s.cli.model).chain(&s.cli.effort).chain(s.for_each.iter().map(|f| &f.flow)) {
+            render_refs(t, &mut |id, name| ferr(format!("{w}: {{{{steps.{id}.{name}}}}} cannot be used in agent, thread, model, effort or for_each.flow")))?;
         }
         if let Some(c) = &s.when {
             let mut types = vec![];
@@ -1091,6 +1142,7 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
     expand_groups(&mut steps, &name)?;
     graph_checks(&steps, &name, agents)?;
     check_refs(&steps, &name, &Scope::new())?;
+    check_threads(&steps, &name, &mut HashMap::new())?;
     let description = sub(&raw.get("description").map(tstr).unwrap_or_default(), &values, &name)?;
     Ok(Flow { name, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
 }
@@ -1202,6 +1254,20 @@ agent = "worker"
             ("[steps.outputs]\nx = \"int\"", "output x must be"),
         ] {
             let m = err_of(&rf.replace("EXTRA", extra), &[]);
+            assert!(m.contains(msg), "{m} !~ {msg}");
+        }
+        let cl = "flow = \"f\"\n[vars]\nm = \"\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nthread = \"t\"\nprovider = \"codex\"\n[[steps]]\nid = \"b\"\nEXTRA\n";
+        let ok = try_load(&cl.replace("EXTRA", "agent = \"worker\"\nthread = \"t\"\nprovider = \"codex\"\nmodel = \"{{m}}\"\neffort = \"high\""), &[("m", "mm")]).unwrap();
+        assert_eq!(ok.steps[1].cli.text(), "provider=codex model=mm effort=high");
+        let unset = try_load(&cl.replace("EXTRA", "agent = \"worker\"\nmodel = \"{{m}}\""), &[]).unwrap();
+        assert_eq!(unset.steps[1].cli, Cli::default(), "an empty var means: not set");
+        for (extra, msg) in [
+            ("agent = \"worker\"\nprovider = \"nope\"", "provider must be one of claude, codex"),
+            ("agent = \"worker\"\nthread = \"t\"", "share thread 't' but set different providers"),
+            ("model = \"x\"\n[steps.run]\ncommand = [\"x\"]", "run step must not set provider, model or effort"),
+            ("agent = \"worker\"\n[steps.check]\ncommand = [\"x\"]\nmodel = \"x\"", "need check.agent"),
+        ] {
+            let m = err_of(&cl.replace("EXTRA", extra), &[]);
             assert!(m.contains(msg), "{m} !~ {msg}");
         }
         let ck = "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[steps.check]\nEXTRA\n";

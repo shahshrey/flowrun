@@ -116,6 +116,7 @@ Key step fields:
 - Top-level: `flow`, `description`, `context_file = "prompts/context.md"` (optional shared context prepended to every agent step and snapshotted into `prompts.json`)
 - `id`, `title`, `after = ["step-id"]`, `timeout = "10m"`
 - Agent step: `agent = "writer"`, `thread = "name"` (optional shared serialized conversation), `prompt = "..."` or `prompt_file = "prompts/write.md"`
+- CLI and model: `provider = "codex"`, `model = "<model id>"` and `effort = "high"` on an agent step, or in `[steps.check]` for its reviewer. Each is optional; what you leave out comes from `agents.toml`. Steps that share a `thread` must use the same provider
 - Command step: `[steps.run]` with `command = [...]`, `timeout = "1m"`, `retry_codes = [75]`
 - Check: `[steps.check]` decides if the step really passed. The agent sees the check before it starts
   - `command = [...]`: a script that must exit 0. Exit 75 means "could not check"
@@ -165,7 +166,8 @@ flowrun done pass | retry <reason> | fail <reason>
 Environment variables:
 - `FLOW_HOME`, `FLOW_FLOWS_DIR`, `FLOW_AGENTS_DIR`, `FLOW_RUNS_ROOT`, `FLOW_PROVIDER`,
   `FLOW_AGENT_COMMAND`, `FLOW_ALLOW_UNCONTAINED`
-- Provider precedence: `--provider` flag > `FLOW_PROVIDER` env > `provider` in `flowrun.toml` >
+- Provider precedence: `--provider` flag > `FLOW_PROVIDER` env > `provider` on the step or check >
+  `provider` in `flowrun.toml` >
   `agents.toml` (`[agents.<name>]` / `[default]`) > `claude`. When switching providers, `model` and
   `effort` come from `[providers.<provider>]` so another provider's model name does not leak.
 - `FLOW_DB_SYNC=normal`: opt-in faster state commits (WAL; survives process crashes).

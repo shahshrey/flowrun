@@ -14,6 +14,7 @@ New:
 - `[steps.outputs]`: steps report checked values that later steps use as `{{steps.<id>.<name>}}`.
 - `when`: run a step only if a comparison is true. Otherwise it is `not_needed`, and the run can still pass.
 - Agent checks: `[steps.check]` with `agent` and `prompt` lets an independent reviewer accept or reject a step.
+- `provider`, `model` and `effort` on a step or its reviewer choose the CLI and model for that step.
 - Decision models: a `question` in `[steps.check]` accepts or rejects a step, and `[steps.decide]` answers yes/no or picks one of `choices` for later steps. They run through the GitHub Copilot CLI or your own command.
 - Agents see how their step is checked before they start, and may choose which files to change.
 - A check that cannot judge (exit 75, reviewer crash) no longer uses up an attempt.

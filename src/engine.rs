@@ -34,6 +34,8 @@ pub struct Config {
     pub agents_dir: PathBuf,
     pub runs_root: PathBuf,
     pub provider_override: Option<String>,
+    /// The override came from --provider or FLOW_PROVIDER, so it also beats a step's own provider.
+    pub provider_forced: bool,
     pub command_override: Option<Vec<String>>,
     pub check_timeout_scale: f64,
     pub extra_env: Vec<(String, String)>,
@@ -52,6 +54,7 @@ impl Config {
             runs_root: home.join("flow-runs"),
             home,
             provider_override: None,
+            provider_forced: false,
             command_override: None,
             check_timeout_scale: 1.0,
             extra_env: vec![],
@@ -228,6 +231,7 @@ pub struct Engine {
     state_init: Mutex<()>,
     pub agents: Vec<AgentSpec>,
     decider: ag::Decider,
+    providers: toml::Table,
     agent_names: HashSet<String>,
     sems: HashMap<String, Sem>,
     global_sem: Option<Sem>,
@@ -283,6 +287,7 @@ impl Engine {
         cfg.runs_root = pyfmt::resolve(&cfg.runs_root);
         let agents = ag::load_agents(&cfg.agents_dir, cfg.provider_override.as_deref(), cfg.command_override.as_deref())?;
         let decider = ag::load_decider(&cfg.agents_dir)?;
+        let providers = ag::load_providers(&cfg.agents_dir)?;
         let sems = agents.iter().map(|a| (a.name.clone(), Sem { n: Mutex::new(a.max_parallel), cv: Condvar::new() })).collect();
         let agent_names = agents.iter().map(|a| a.name.clone()).collect();
         let base_env: Vec<(String, String)> = match &cfg.home_cfg.inherit_env {
@@ -298,6 +303,7 @@ impl Engine {
             state_init: Mutex::new(()),
             agents,
             decider,
+            providers,
             agent_names,
             sems,
             global_sem,
@@ -1077,6 +1083,7 @@ impl Engine {
         let Some(spec) = s.agent().and_then(|a| self.agent(a)) else {
             return Ok(fail("hard", format!("unknown agent {}", s.agent().map(repr).unwrap_or("None".into()))));
         };
+        let spec = &ag::for_step(spec, &s.cli, self.cfg.home_cfg.provider.as_deref(), self.cfg.provider_forced, &self.providers);
         let st = self.st();
         let grp = s.thread().unwrap_or("").to_string();
         let logs = run_dir.join("logs");
@@ -1116,13 +1123,14 @@ impl Engine {
                     st.event(rid, Some(path), "not_started", "run aborted while waiting for an agent slot")?;
                     return Ok(fail("transient", "not started: run aborted"));
                 }
-                self.say(&format!("{rid} {path}: agent {} ({}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
+                let model = if spec.model.is_empty() { String::new() } else { format!(" {}", spec.model) };
+                self.say(&format!("{rid} {path}: agent {} ({}{model}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
                 res = Some(ag::run_agent(spec, &prompt, sid.as_deref(), &env, &workdir, &unique(&logs.join(format!("{safe}.{n}.log"))),
                                          abort, Some(timeout))?);
             }
             let r = res.as_ref().unwrap();
             st.event_j(rid, Some(path), "agent_exit",
-                       &json!({"rc": r.rc, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
+                       &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
             if !grp.is_empty() && r.rc == 0 {
                 if let Some(id) = r.session_id.as_deref().filter(|x| !x.is_empty()) {
                     st.save_session(rid, &spec.name, &grp, &spec.provider, id)?;
@@ -1326,6 +1334,7 @@ impl Engine {
         review.title = format!("Review: {}", s.title);
         review.prompt = review_prompt(s, c);
         review.agent = Some(agent.to_string());
+        review.cli = c.cli.clone();
         review.thread = None;
         review.check = None;
         if !s.outputs.is_empty() {
