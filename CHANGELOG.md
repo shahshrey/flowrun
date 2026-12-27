@@ -24,7 +24,7 @@ Fixes:
 
 - Fixed: a crash during a check repeated the finished work on resume. The run now continues at the check.
 - Fixed: a plain `finally = true` step ran first. It now waits for all other steps.
-- Fixed: on Windows, Codex and Copilot use PowerShell, but the built-in instructions only had bash commands. Small models then failed to record their result.
+- Fixed: on Windows, Codex and Copilot use PowerShell, but got instructions for bash. Small models then failed to record their result or wrote files to the wrong place. They get PowerShell instructions now.
 - When an agent ends normally but forgets to record a result, flowrun reminds it once in the same conversation. If that does not help, the step's check decides; without a check the attempt fails.
 - Fixed: `resume` forgot the provider from `--provider`.
 - Fixed: when a CLI wrote its error only to stderr, the failed step had no reason.

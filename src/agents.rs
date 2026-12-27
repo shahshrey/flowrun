@@ -323,21 +323,31 @@ pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), Stri
     }
 }
 
-/// Codex and Copilot run commands in PowerShell on Windows, where the bash forms above fail.
-const POWERSHELL: &str = "- If your shell is PowerShell, not bash: every $NAME here and in the step is $env:NAME, for example
-  \"$env:RUN_DIR/out.txt\". A program in a variable needs & in front:
-    & $env:PY -X utf8 -I <script>
-    & $env:FLOWRUN done pass      (the same for done retry and done fail)
-  Check that the last command worked: it prints `done recorded`.
-";
+const BASH: &str = "- Shell: bash (git-bash on Windows). Quote paths: \"$RUN_DIR/...\". Run Python as \"$PY\" -X utf8 -I <script>.\n";
+const POWERSHELL: &str = "- Shell: PowerShell. Where the step says $NAME, write $env:NAME ($NAME alone is empty), for example \"$env:RUN_DIR/out.txt\".
+  A program in a variable needs & in front. Run Python as & $env:PY -X utf8 -I <script>.\n";
 
 /// Sent once, in the same conversation, to an agent that ended without recording a result.
-pub const REMINDER: &str = "You ended without recording a result, so the step does not count yet. If work is missing, finish it now.
-Then run this as your last action, in its own command (bash first, PowerShell second):
+const REMINDER: &str = "You ended without recording a result, so the step does not count yet. If work is missing, finish it now.
+Then run this as your last action, in its own command:
     \"$FLOWRUN\" done pass
-    & $env:FLOWRUN done pass
-Use `done retry <reason>` or `done fail <reason>` instead if the step did not succeed.
+If the step did not succeed, use one of these instead:
+    \"$FLOWRUN\" done retry <short_reason>
+    \"$FLOWRUN\" done fail <short_reason>
 ";
+
+/// Our instructions are written for bash. Codex and Copilot run PowerShell on Windows, where
+/// `"$FLOWRUN" done pass` is a syntax error and `"$RUN_DIR/x"` means `/x`.
+fn for_shell(text: String, provider: &str, windows: bool) -> String {
+    if !windows || !matches!(provider, "codex" | "copilot") {
+        return text;
+    }
+    text.replace(BASH, POWERSHELL).replace("\"$FLOWRUN\" done", "& $env:FLOWRUN done").replace("\"$FLOW_OUTPUTS\"", "\"$env:FLOW_OUTPUTS\"")
+}
+
+pub fn reminder(spec: &AgentSpec) -> String {
+    for_shell(REMINDER.to_string(), &spec.provider, cfg!(windows))
+}
 
 /// Python str.strip() (whitespace).
 pub fn pystrip(s: &str) -> &str {
@@ -350,23 +360,16 @@ pub fn build_prompt(spec: &AgentSpec, title: &str, prompt: &str, feedback: &str,
     let mut parts: Vec<String> = vec![];
     if !continuing {
         parts.push(pystrip(&spec.role).to_string());
-        parts.push(match protocol {
-            Some(p) => p.to_string(),
-            None if cfg!(windows) => format!("{PROTOCOL}{POWERSHELL}"),
-            None => PROTOCOL.to_string(),
-        });
+        parts.push(protocol.unwrap_or(PROTOCOL).to_string());
     } else {
         parts.push("Next step of the same flow, same rules as before (record the result with \"$FLOWRUN\" done pass|retry|fail ... as your last action).".into());
-        if protocol.is_none() && cfg!(windows) {
-            parts.push(POWERSHELL.trim_end().to_string());
-        }
     }
     parts.push(format!("## Step: {title}{}", if attempt > 1 { format!(" (attempt {attempt})") } else { String::new() }));
     parts.push(pystrip(prompt).to_string());
     if !feedback.is_empty() {
         parts.push(format!("## The check failed on the previous attempt. Fix exactly this:\n{}", tail(pystrip(feedback), 6000)));
     }
-    parts.join("\n\n") + "\n"
+    for_shell(parts.join("\n\n") + "\n", &spec.provider, cfg!(windows))
 }
 
 // ---------------------------------------------------------------- exe resolution
@@ -1100,6 +1103,14 @@ mod tests {
         let p = build_prompt(&s, "T", " D ", "", 1, false, None);
         assert!(p.starts_with("# Role\n\n## How this step works"));
         assert!(p.ends_with("## Step: T\n\nD\n"));
+        // PowerShell gets no bash commands from us
+        for provider in ["codex", "copilot"] {
+            let ps = for_shell(format!("{PROTOCOL}{REMINDER}"), provider, true);
+            assert!(ps.contains("Shell: PowerShell") && ps.contains("& $env:FLOWRUN done retry"));
+            assert!(!ps.contains("bash") && !ps.contains("\"$FLOWRUN\"") && !ps.contains("\"$PY\""), "{ps}");
+        }
+        assert_eq!(for_shell(PROTOCOL.into(), "claude", true), PROTOCOL);
+        assert_eq!(for_shell(PROTOCOL.into(), "codex", false), PROTOCOL);
         let p = build_prompt(&s, "T", "D", "fix it", 2, true, None);
         assert!(p.starts_with("Next step of the same flow"));
         assert!(p.contains("## Step: T (attempt 2)"));

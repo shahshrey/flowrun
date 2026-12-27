@@ -951,7 +951,7 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
         }
         expand_groups(&mut s.loop_steps, &format!("{where_}/{}", s.id))?;
     }
-    // everything that waits for a plain finally step comes after all of them
+    // plain finally steps wait for every step that does not (directly or not) wait for one of them
     let mut behind = plain.clone();
     while let Some(s) = steps.iter().find(|s| !behind.contains(&s.id) && s.after.iter().any(|a| behind.contains(a))) {
         behind.push(s.id.clone());

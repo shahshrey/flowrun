@@ -1184,10 +1184,11 @@ impl Engine {
         let Some(mut res) = res else { return Ok(fail("transient", "agent did not start")) };
         if let (0, false, false, Some(id)) = (res.rc, res.timed_out, outcome_file.exists(), res.session_id.clone()) {
             st.event(rid, Some(path), "reminder", "the agent ended without recording a result")?;
-            if let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, ag::REMINDER, Some(&id), &outcome_file, timeout, abort)? {
-                if outcome_file.exists() {
-                    res = r;
-                }
+            let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, &ag::reminder(spec), Some(&id), &outcome_file, timeout, abort)? else {
+                return Ok(fail("transient", "not started: run aborted"));
+            };
+            if outcome_file.exists() || r.timed_out || abort.is_some_and(|f| f()) {
+                res = r;
             }
         }
         if outcome_file.exists() {
