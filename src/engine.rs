@@ -1296,7 +1296,8 @@ impl Engine {
             let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, &ag::reminder(spec), Some(&id), &outcome_file, timeout, abort)? else {
                 return Ok(fail("transient", "not started: the run stops"));
             };
-            if outcome_file.exists() || r.timed_out {
+            let killed = r.rc != 0 && !s.is_finally() && st.stopping(rid)?.is_some();
+            if outcome_file.exists() || r.timed_out || killed {
                 res = r;
             }
         }

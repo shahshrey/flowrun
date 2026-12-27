@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 Breaking changes to flow files. A run started with 0.1.0 cannot be resumed if its flow uses a key that was renamed or removed.
 

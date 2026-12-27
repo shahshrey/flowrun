@@ -1031,6 +1031,15 @@ fn a_failure_in_a_loop_or_a_resumed_thread_that_reaches_the_limit_is_kept() {
 }
 
 #[test]
+fn a_step_that_is_stopped_during_the_reminder_goes_on_after_a_forced_resume() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[limits]\ntime = \"5s\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.outputs]\nk = \"text\"\n[steps.check]\nagent = \"checker\"\nprompt = \"OK?\"\n"));
+    t.plan(json!({"a": [{"outcome": "none"}, {"outcome": "none", "sleep": 60}]}));
+    let (e, rid, _) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "skipped")]));
+}
+
+#[test]
 fn the_time_of_finally_steps_is_saved_while_they_run() {
     let t = T::new();
     t.flow("f", &(chain("[limits]\ntime = \"2s\"", &["a"]) + &format!("[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n")));
