@@ -858,9 +858,9 @@ mod tests {
 
         let d = tmpdir();
         std::fs::write(d.join("agents.toml"), concat!(
-            "[default]\nprovider = \"claude\"\nmodel = \"claude-sonnet-4-5\"\n",
-            "[providers.codex]\nmodel = \"gpt-5.4\"\neffort = \"high\"\n",
-            "[providers.copilot]\nmodel = \"gemini-4-neon\"\neffort = \"medium\"\n",
+            "[default]\nprovider = \"claude\"\nmodel = \"claude-model\"\n",
+            "[providers.codex]\nmodel = \"codex-model\"\neffort = \"high\"\n",
+            "[providers.copilot]\nmodel = \"copilot-model\"\neffort = \"medium\"\n",
             "[agents.writer]\n"
         )).unwrap();
         std::fs::write(d.join("writer.md"), "# writer\n").unwrap();
@@ -868,13 +868,13 @@ mod tests {
         // Switching from claude -> codex picks [providers.codex] model/effort, not claude's default model.
         let codex_specs = load_agents(&d, Some("codex"), None).unwrap();
         assert_eq!(codex_specs[0].provider, "codex");
-        assert_eq!(codex_specs[0].model, "gpt-5.4");
+        assert_eq!(codex_specs[0].model, "codex-model");
         assert_eq!(codex_specs[0].effort, "high");
         let (cmd, stdin) = agent_command(&codex_specs[0], "hello", "sid-1", false, &d.join("p.md")).unwrap();
-        assert_eq!(cmd, vec!["codex", "exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "-"]);
+        assert_eq!(cmd, vec!["codex", "exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--model", "codex-model", "-c", "model_reasoning_effort=high", "-"]);
         assert_eq!(stdin.as_deref(), Some("hello"));
         let (rcmd, _) = agent_command(&codex_specs[0], "next", "tid-99", true, &d.join("p.md")).unwrap();
-        assert_eq!(rcmd, vec!["codex", "exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "tid-99", "-"]);
+        assert_eq!(rcmd, vec!["codex", "exec", "resume", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--model", "codex-model", "-c", "model_reasoning_effort=high", "tid-99", "-"]);
         let jsonl = "{\"type\":\"thread.started\",\"thread_id\":\"tid-99\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"i0\",\"type\":\"agent_message\",\"text\":\"all done\"}}\n";
         let (got_sid, _, summary) = parse_result(&codex_specs[0], jsonl);
         assert_eq!(got_sid.as_deref(), Some("tid-99"));
@@ -883,11 +883,11 @@ mod tests {
         // Switching from claude -> copilot works directly without opt-in and picks [providers.copilot].
         let copilot_specs = load_agents(&d, Some("copilot"), None).unwrap();
         assert_eq!(copilot_specs[0].provider, "copilot");
-        assert_eq!(copilot_specs[0].model, "gemini-4-neon");
+        assert_eq!(copilot_specs[0].model, "copilot-model");
         assert_eq!(copilot_specs[0].effort, "medium");
         let (ccmd, cstdin) = agent_command(&copilot_specs[0], "hi", "sid-2", false, &d.join("p.md")).unwrap();
         assert_eq!(ccmd[0], "copilot");
-        assert!(ccmd.contains(&"--model".to_string()) && ccmd.contains(&"gemini-4-neon".to_string()));
+        assert!(ccmd.contains(&"--model".to_string()) && ccmd.contains(&"copilot-model".to_string()));
         assert!(ccmd.contains(&"--reasoning-effort".to_string()) && ccmd.contains(&"medium".to_string()));
         assert!(cstdin.is_none());
 

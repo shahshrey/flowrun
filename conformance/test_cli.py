@@ -855,6 +855,17 @@ class Loops(Base):
         self.assertEqual(len(self.calls("loop/write")), 1)
 
 
+# ===================================================================== starter project
+class Starter(Base):
+    def test_init_pins_no_model(self):
+        """A pinned model breaks the quick start for accounts that cannot use it."""
+        d = self.home / "starter"
+        self.assertEqual(self.cli("init", str(d)).returncode, 0)
+        for f in (d / "agents" / "agents.toml", Path(__file__).parents[1] / "agents" / "agents.toml"):
+            live = [l for l in f.read_text(encoding="utf-8").splitlines() if l.strip().startswith(("model", "effort"))]
+            self.assertEqual(live, [], str(f))
+
+
 # ===================================================================== agent checks
 class AgentChecks(Base):
     def test_author_sees_the_criteria_and_reviewer_sees_the_task(self):
