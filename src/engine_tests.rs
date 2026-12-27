@@ -271,9 +271,9 @@ fn inner_loop_that_is_not_needed_later_does_not_fail_the_run() {
     let n = t.script_file("n", "import json, os\nfrom pathlib import Path\np = Path(os.environ['RUN_DIR']) / 'n'\nn = int(p.read_text()) + 1 if p.exists() else 1\np.write_text(str(n)); Path(os.environ['FLOW_OUTPUTS']).write_text(json.dumps({'n': n}))\n");
     let two = t.script_file("two", "import os, sys\nfrom pathlib import Path\nsys.exit(0 if (Path(os.environ['RUN_DIR']) / 'n').read_text() == '2' else 1)\n");
     let ok = t.script_file("ok", "print('ok')\n");
-    t.flow("f", &"flow = \"f\"\n[[steps]]\nid = \"o\"\n[steps.check]\ncommand = [\"TWO\"]\nmax_attempts = 3\n[[steps.loop]]\nid = \"c\"\n[steps.loop.run]\ncommand = [\"NN\"]\n[steps.loop.outputs]\nn = \"number\"\n\
-        [[steps.loop]]\nid = \"i\"\nafter = [\"c\"]\nwhen = \"{{steps.c.n}} == 1\"\n[steps.loop.check]\ncommand = [\"OK\"]\n[[steps.loop.loop]]\nid = \"x\"\nagent = \"worker\"\n"
-        .replace("TWO", &two).replace("NN", &n).replace("OK", &ok));
+    t.flow("f", &"flow = \"f\"\n[[steps]]\nid = \"o\"\n[steps.check]\ncommand = [\"<two>\"]\nmax_attempts = 3\n[[steps.loop]]\nid = \"c\"\n[steps.loop.run]\ncommand = [\"<n>\"]\n[steps.loop.outputs]\nn = \"number\"\n\
+        [[steps.loop]]\nid = \"i\"\nafter = [\"c\"]\nwhen = \"{{steps.c.n}} == 1\"\n[steps.loop.check]\ncommand = [\"<ok>\"]\n[[steps.loop.loop]]\nid = \"x\"\nagent = \"worker\"\n"
+        .replace("<two>", &two).replace("<n>", &n).replace("<ok>", &ok));
     let (e, rid, s) = t.run("f");
     assert_eq!((s.as_str(), t.steps_called().len()), ("passed", 1));
     assert_eq!(t.statuses(&e, &rid), st(&[("o", "passed"), ("o/c", "passed"), ("o/i", "not_needed")]));
