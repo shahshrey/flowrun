@@ -203,6 +203,72 @@ pub const PROTOCOL: &str = "## How this step works (flowrun)
 - Never run wide filesystem searches (find /, find ~, a whole drive); use the paths the step gives.
 ";
 
+/// agents.toml `[decisions]`: who answers decision questions. `--provider` does not change it.
+#[derive(Debug, Clone)]
+pub struct Decider {
+    pub provider: String,
+    pub model: String,
+    pub command: Vec<String>,
+}
+
+pub fn load_decider(agents_dir: &Path) -> R<Decider> {
+    let p = agents_dir.join("agents.toml");
+    let cfg: toml::Table = toml::from_str(&std::fs::read_to_string(&p)?).map_err(|e| Error::Other(format!("{}: {e}", p.display())))?;
+    let empty = toml::Table::new();
+    let t = match cfg.get("decisions") {
+        None => &empty,
+        Some(v) => v.as_table().ok_or_else(|| Error::Other("agents.toml: decisions must be a table".into()))?,
+    };
+    if let Some(k) = t.keys().find(|k| !["provider", "model", "command"].contains(&k.as_str())) {
+        return Err(Error::Other(format!("agents.toml [decisions]: unknown key {}; allowed command, model, provider", repr(k))));
+    }
+    let text = |k: &str| t.get(k).map(crate::flow::tstr).unwrap_or_default();
+    let provider = if text("provider").is_empty() { "copilot".into() } else { text("provider") };
+    let d = Decider { provider, model: text("model"), command: str_list(t.get("command")) };
+    match d.provider.as_str() {
+        "copilot" if d.command.is_empty() => Ok(d),
+        "command" if !d.command.is_empty() && d.model.is_empty() => Ok(d),
+        "copilot" => Err(Error::Other("agents.toml [decisions]: command needs provider = \"command\"".into())),
+        "command" => Err(Error::Other("agents.toml [decisions]: provider = \"command\" needs command = [...] and no model".into())),
+        o => Err(Error::Other(format!("agents.toml [decisions]: provider must be copilot or command, got {}", repr(o)))),
+    }
+}
+
+/// (argv, stdin) for one question. A command gets {question, choices, input} as JSON.
+pub fn decision_command(d: &Decider, question: &str, choices: &[String], input: &str) -> (Vec<String>, String) {
+    if d.provider == "command" {
+        return (d.command.clone(), serde_json::json!({"question": question, "choices": choices, "input": input}).to_string());
+    }
+    let kind = if choices.is_empty() { "boolean" } else { "choice" };
+    let mut cmd: Vec<String> = ["copilot", "-p", question, "--decision", kind, "--output-format", "json", "--no-auto-update"].iter().map(|s| s.to_string()).collect();
+    for c in choices {
+        cmd.extend(["--choice".into(), c.clone()]);
+    }
+    if !d.model.is_empty() {
+        cmd.extend(["--model".into(), d.model.clone()]);
+    }
+    (cmd, input.to_string())
+}
+
+/// {"value": ..., "probability": ...} (or Copilot's decision.result line) -> (value, probability).
+/// For yes/no the probability is that of yes; for a choice, that of the chosen one.
+pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), String> {
+    let d = std::iter::once(stdout).chain(stdout.lines().rev())
+        .find_map(|l| serde_json::from_str::<J>(l).ok().filter(|v| v.is_object()))
+        .ok_or("it printed no JSON answer")?;
+    let a = d.get("answer").filter(|a| a.is_object()).unwrap_or(&d);
+    let value = a.get("value").cloned().unwrap_or(J::Null);
+    let known = if choices.is_empty() { value.is_boolean() } else { value.as_str().is_some_and(|v| choices.iter().any(|c| c == v)) };
+    if !known {
+        return Err(format!("unexpected answer {value}"));
+    }
+    let listed = || a.get("probabilities")?.as_array()?.iter().find(|p| p.get("value") == Some(&value))?.get("probability")?.as_f64();
+    match a.get("probability").and_then(|p| p.as_f64()).or_else(listed) {
+        Some(p) if (0.0..=1.0).contains(&p) => Ok((value, p)),
+        _ => Err("the answer has no probability from 0 to 1".into()),
+    }
+}
+
 /// Python str.strip() (whitespace).
 pub fn pystrip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
@@ -866,6 +932,16 @@ mod tests {
         std::fs::write(d.join("writer.md"), "# writer\n").unwrap();
 
         // Switching from claude -> codex picks [providers.codex] model/effort, not claude's default model.
+        // decisions: Copilot without a model unless one is set
+        let dec = load_decider(&d).unwrap();
+        let (cmd, stdin) = decision_command(&dec, "Is it?", &[], "text");
+        assert_eq!((cmd[0].as_str(), cmd.contains(&"--model".to_string()), stdin.as_str()), ("copilot", false, "text"));
+        let ab = ["a".to_string(), "b".to_string()];
+        assert_eq!(parse_decision("noise\n{\"answer\":{\"value\":\"b\",\"probabilities\":[{\"probability\":0.9,\"value\":\"b\"}]}}\n", &ab), Ok((J::from("b"), 0.9)));
+        assert_eq!(parse_decision("{\"value\": false, \"probability\": 0.1}", &[]), Ok((J::from(false), 0.1)));
+        for bad in ["", "yes", "{\"value\": \"c\", \"probability\": 1}", "{\"value\": \"a\"}", "{\"value\": \"a\", \"probability\": 7}"] {
+            assert!(parse_decision(bad, &ab).is_err(), "{bad}");
+        }
         let codex_specs = load_agents(&d, Some("codex"), None).unwrap();
         assert_eq!(codex_specs[0].provider, "codex");
         assert_eq!(codex_specs[0].model, "codex-model");

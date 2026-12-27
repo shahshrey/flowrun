@@ -14,9 +14,10 @@ const TOP_KEYS: &[&str] = &["flow", "description", "context_file", "vars", "step
 const STEP_KEYS: &[&str] = &[
     "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
     "group", "on_fail", "finally",
-    "check", "retry", "run", "for_each", "loop", "timeout", "when", "outputs",
+    "check", "retry", "run", "for_each", "loop", "timeout", "when", "outputs", "decide",
 ];
-const CHECK_KEYS: &[&str] = &["command", "agent", "prompt", "max_attempts", "timeout"];
+const CHECK_KEYS: &[&str] = &["command", "question", "input", "text", "min_probability", "agent", "prompt", "max_attempts", "timeout"];
+const DECIDE_KEYS: &[&str] = &["question", "input", "text", "choices"];
 const RETRY_KEYS: &[&str] = &["max_attempts", "on_exhausted", "backoff"];
 const FOR_EACH_KEYS: &[&str] = &[
     "flow", "items", "items_key", "item_vars", "max_items",
@@ -107,10 +108,55 @@ pub fn parse_duration(v: Option<&T>, default: f64) -> R<f64> {
     })
 }
 
+/// One question for a decision model: yes/no, or one of `choices`.
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub question: String,
+    /// What the question is about: a file (relative to the run directory) or the text itself.
+    pub input: Option<String>,
+    pub text: Option<String>,
+    pub choices: Vec<String>,
+}
+
+impl Question {
+    fn texts_mut(&mut self) -> Vec<&mut String> {
+        let mut v = vec![&mut self.question];
+        v.extend(self.input.iter_mut());
+        v.extend(self.text.iter_mut());
+        v
+    }
+}
+
+/// The question/input/text/choices keys shared by [steps.check] and [steps.decide].
+fn question(t: &Table, w: &str) -> R<Option<Question>> {
+    let (input, text) = (opt_str(t, "input", w)?, opt_str(t, "text", w)?);
+    let Some(question) = opt_str(t, "question", w)? else {
+        if input.is_some() || text.is_some() {
+            return ferr(format!("{w}: input and text need a question"));
+        }
+        return Ok(None);
+    };
+    if input.is_some() == text.is_some() {
+        return ferr(format!("{w}: a question needs either input = \"<file>\" or text = \"<text>\""));
+    }
+    if input.as_ref().is_some_and(|i| i.starts_with('$')) {
+        return ferr(format!("{w}: input is not a shell string; write a path relative to the run directory, or {{{{run_dir}}}}/..."));
+    }
+    let choices = str_list_strict(t.get("choices"), "choices", w)?;
+    let distinct: HashSet<&String> = choices.iter().collect();
+    if t.contains_key("choices") && (choices.len() < 2 || distinct.len() != choices.len() || choices.iter().any(|c| c.is_empty() || c.contains("{{"))) {
+        return ferr(format!("{w}: choices must be at least two different fixed texts, got {}", list_repr(&choices)));
+    }
+    Ok(Some(Question { question: question.split_whitespace().collect::<Vec<_>>().join(" "), input, text, choices }))
+}
+
 #[derive(Debug, Clone)]
 pub struct Check {
     /// Script that must exit 0; empty when only an agent checks. Runs before the agent.
     pub command: Vec<String>,
+    /// Yes/no question for a decision model; passes when P(yes) >= min_probability. Runs second.
+    pub question: Option<Question>,
+    pub min_probability: f64,
     /// Independent reviewer: a fresh session of this agent judges the step against `prompt`.
     pub agent: Option<String>,
     pub prompt: String,
@@ -152,6 +198,7 @@ pub enum Kind {
     Run,
     Loop,
     ForEach,
+    Decide,
 }
 
 impl Kind {
@@ -161,6 +208,7 @@ impl Kind {
             Kind::Run => "run",
             Kind::Loop => "loop",
             Kind::ForEach => "for_each",
+            Kind::Decide => "decide",
         }
     }
 }
@@ -253,6 +301,7 @@ pub struct Step {
     pub retry: Option<Retry>,
     pub for_each: Option<ForEach>,
     pub run: Option<RunCmd>,
+    pub decide: Option<Question>,
     pub loop_steps: Vec<Step>,
     pub timeout: Option<f64>,
     pub when: Option<When>,
@@ -266,10 +315,12 @@ impl Step {
         if let Some(c) = &mut self.check {
             v.push(&mut c.prompt);
             v.extend(c.command.iter_mut());
+            v.extend(c.question.iter_mut().flat_map(|q| q.texts_mut()));
         }
         if let Some(r) = &mut self.run {
             v.extend(r.command.iter_mut());
         }
+        v.extend(self.decide.iter_mut().flat_map(|q| q.texts_mut()));
         if let Some(fe) = &mut self.for_each {
             v.push(&mut fe.items);
             v.extend(fe.item_vars.iter_mut().map(|(_, x)| x));
@@ -289,6 +340,8 @@ impl Step {
             Kind::ForEach
         } else if self.run.is_some() {
             Kind::Run
+        } else if self.decide.is_some() {
+            Kind::Decide
         } else {
             Kind::Agent
         }
@@ -590,6 +643,7 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         retry: None,
         for_each: None,
         run: None,
+        decide: None,
         loop_steps: vec![],
         timeout: None,
         when: None,
@@ -635,14 +689,27 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         };
         let agent = opt_str(c, "agent", &cw)?.filter(|a| !a.is_empty());
         let prompt = opt_str(c, "prompt", &cw)?.unwrap_or_default().trim().to_string();
-        if command.is_empty() && agent.is_none() {
-            return ferr(format!("{w}: check needs command = [...] or agent = \"<name>\""));
+        let question = question(c, &cw)?;
+        if command.is_empty() && agent.is_none() && question.is_none() {
+            return ferr(format!("{w}: check needs command = [...], question = \"...\" or agent = \"<name>\""));
         }
+        let min_probability = match c.get("min_probability") {
+            None => 0.5,
+            Some(v) => {
+                let p = v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).unwrap_or(-1.0);
+                if question.is_none() || !(0.0..=1.0).contains(&p) {
+                    return ferr(format!("{w}: check.min_probability goes with a question and is from 0 to 1, got {}", trepr(v)));
+                }
+                p
+            }
+        };
         if agent.is_some() == prompt.is_empty() {
             return ferr(format!("{w}: check.agent and check.prompt (what the reviewer judges) go together"));
         }
         st.check = Some(Check {
             command,
+            question,
+            min_probability,
             agent,
             prompt,
             max_attempts: c.get("max_attempts").map(py_int).transpose()?.unwrap_or(1),
@@ -733,11 +800,20 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
             retry_codes: codes,
         });
     }
+    if let Some(qv) = d.get("decide") {
+        let dw = format!("{w} decide");
+        let t = as_table(&dw, qv)?;
+        keys(&dw, t, DECIDE_KEYS)?;
+        match question(t, &dw)? {
+            Some(q) => st.decide = Some(q),
+            None => return ferr(format!("{dw}: needs question = \"...\"")),
+        }
+    }
     for (i, ch) in raw_loop.iter().enumerate() {
         st.loop_steps.push(step(ch, &format!("{w} loop step {}", i + 1), values, flow_dir, frozen, collected)?);
     }
     let mut kinds: Vec<&str> = vec![];
-    for k in ["for_each", "run"] {
+    for k in ["for_each", "run", "decide"] {
         if truthy(d.get(k)) {
             kinds.push(k);
         }
@@ -749,7 +825,7 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         return ferr(format!("{w}: for_each inside a check loop is not supported (its items would not re-run per pass)"));
     }
     if kinds.len() > 1 {
-        return ferr(format!("{w}: a step has at most one of for_each, run, loop (has {})", list_repr(&kinds)));
+        return ferr(format!("{w}: a step has at most one of for_each, run, decide, loop (has {})", list_repr(&kinds)));
     }
     let k = st.kind();
     if k == Kind::Agent && st.agent().is_none() && !st.is_finally() {
@@ -772,6 +848,13 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     }
     if !st.outputs.is_empty() && !matches!(k, Kind::Agent | Kind::Run) {
         return ferr(format!("{w}: outputs only work on agent and run steps"));
+    }
+    if let Some(q) = &st.decide {
+        if st.check.is_some() {
+            return ferr(format!("{w}: a decide step cannot have a check"));
+        }
+        let answer = if q.choices.is_empty() { OutType::Boolean } else { OutType::Choice(q.choices.clone()) };
+        st.outputs = vec![("answer".into(), answer), ("probability".into(), OutType::Number)];
     }
     if st.check.is_some() && st.retry.is_some() {
         return ferr(format!("{w}: check cannot combine with retry"));
@@ -1123,7 +1206,7 @@ agent = "worker"
         }
         let ck = "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[steps.check]\nEXTRA\n";
         for (extra, msg) in [
-            ("max_attempts = 2", "check needs command = [...] or agent"),
+            ("max_attempts = 2", "check needs command = [...]"),
             ("agent = \"worker\"", "check.agent and check.prompt"),
             ("command = [\"x\"]\nprompt = \"p\"", "check.agent and check.prompt"),
             ("command = []", "check.command must be a non-empty list"),
@@ -1131,6 +1214,32 @@ agent = "worker"
         ] {
             let m = err_of(&ck.replace("EXTRA", extra), &[]);
             assert!(m.contains(msg), "{m} !~ {msg}");
+        }
+        for (extra, msg) in [
+            ("question = \"q\"", "needs either input"),
+            ("question = \"q\"\ninput = \"a\"\ntext = \"b\"", "needs either input"),
+            ("question = \"q\"\ninput = \"$RUN_DIR/a\"", "not a shell string"),
+            ("question = \"q\"\ninput = \"a\"\nmin_probability = 2", "from 0 to 1"),
+            ("command = [\"x\"]\nmin_probability = 0.9", "goes with a question"),
+        ] {
+            let m = err_of(&ck.replace("EXTRA", extra), &[]);
+            assert!(m.contains(msg), "{m} !~ {msg}");
+        }
+        let dc = "flow = \"f\"\n[[steps]]\nid = \"d\"\n[steps.decide]\nquestion = \"q\"\ntext = \"t\"\nCH\n[[steps]]\nid = \"n\"\nafter = [\"d\"]\nagent = \"worker\"\nwhen = \"{{steps.d.answer}} == VAL\"\n";
+        for (ch, val, msg) in [
+            ("", "true", ""),
+            ("choices = [\"a\", \"b\"]", "b", ""),
+            ("", "yes", "it is true or false"),
+            ("choices = [\"a\", \"b\"]", "c", "it is one of"),
+            ("choices = [\"a\"]", "a", "at least two different"),
+        ] {
+            let text = dc.replace("CH", ch).replace("VAL", val);
+            if msg.is_empty() {
+                try_load(&text, &[]).unwrap();
+            } else {
+                let m = err_of(&text, &[]);
+                assert!(m.contains(msg), "{m} !~ {msg}");
+            }
         }
         let both = try_load(&ck.replace("EXTRA", "command = [\"x\"]\nagent = \"worker\"\nprompt = \" Good? \""), &[]).unwrap();
         assert_eq!(both.steps[0].check.as_ref().unwrap().prompt, "Good?");

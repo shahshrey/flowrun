@@ -296,12 +296,15 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
         if let Some(e) = &s.run {
             bits.push(format!("run={}", short_cmd(&e.command)));
         }
+        if let Some(q) = &s.decide {
+            bits.push(format!("decide={}", if q.choices.is_empty() { "yes/no".into() } else { q.choices.join("|") }));
+        }
         if let Some(fe) = &s.for_each {
             bits.push(format!("for_each={} on_item_fail={}", fe.flow, fe.on_item_fail));
         }
         if let Some(c) = &s.check {
             let script = (!c.command.is_empty()).then(|| short_cmd(&c.command));
-            let by: Vec<String> = script.into_iter().chain(c.agent.iter().map(|a| format!("agent:{a}"))).collect();
+            let by: Vec<String> = script.into_iter().chain(c.question.iter().map(|_| "question".to_string())).chain(c.agent.iter().map(|a| format!("agent:{a}"))).collect();
             bits.push(format!("check={} (x{})", by.join(" + "), c.max_attempts));
         }
         if let Some(c) = &s.when {

@@ -34,6 +34,14 @@ timeout_s = 1800
 # effort = "high"
 # args = ["--deny-url=example.com", "--deny-url=https://*.example.com"]
 
+# Who answers `question` checks and [steps.decide]. Default: GitHub Copilot CLI with its own default model.
+# [decisions]
+# provider = "copilot"
+# model = "<decision model id>"
+# Or any other decision model through your own script (see README):
+# provider = "command"
+# command = ["scripts/decide.py"]
+
 [agents.writer]
 max_parallel = 3
 

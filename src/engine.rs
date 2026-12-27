@@ -128,6 +128,14 @@ enum Verdict {
     None(String),
 }
 
+/// What came back from a decision model.
+enum Reply {
+    Answer(J, f64),
+    /// The text to judge is missing or empty: asking would only give a made-up answer.
+    BadInput(String),
+    None(String),
+}
+
 /// How often a check that gives no verdict is run before the step fails.
 const CHECK_TRIES: u32 = 3;
 /// Exit code of a script (EX_TEMPFAIL) that could not do its job right now.
@@ -146,6 +154,10 @@ fn acceptance(c: &fl::Check, resolved: &[String]) -> String {
     let mut out = String::from("\n\n## How this step is accepted\n");
     if !resolved.is_empty() {
         out.push_str(&format!("- This command must exit 0 (run it yourself before you finish): {}\n", list_repr(resolved)));
+    }
+    if let Some(q) = &c.question {
+        let about = q.input.as_ref().map(|i| format!(" (about the file {i}; a relative path starts at $RUN_DIR)")).unwrap_or_default();
+        out.push_str(&format!("- The answer to this question must be yes{about}: {}\n", q.question));
     }
     if c.agent.is_some() {
         out.push_str(&format!("- An independent reviewer judges the result: {}\n", c.prompt));
@@ -215,6 +227,7 @@ pub struct Engine {
     state: OnceLock<State>,
     state_init: Mutex<()>,
     pub agents: Vec<AgentSpec>,
+    decider: ag::Decider,
     agent_names: HashSet<String>,
     sems: HashMap<String, Sem>,
     global_sem: Option<Sem>,
@@ -269,6 +282,7 @@ impl Engine {
         cfg.agents_dir = pyfmt::resolve(&cfg.agents_dir);
         cfg.runs_root = pyfmt::resolve(&cfg.runs_root);
         let agents = ag::load_agents(&cfg.agents_dir, cfg.provider_override.as_deref(), cfg.command_override.as_deref())?;
+        let decider = ag::load_decider(&cfg.agents_dir)?;
         let sems = agents.iter().map(|a| (a.name.clone(), Sem { n: Mutex::new(a.max_parallel), cv: Condvar::new() })).collect();
         let agent_names = agents.iter().map(|a| a.name.clone()).collect();
         let base_env: Vec<(String, String)> = match &cfg.home_cfg.inherit_env {
@@ -283,6 +297,7 @@ impl Engine {
             state: OnceLock::new(),
             state_init: Mutex::new(()),
             agents,
+            decider,
             agent_names,
             sems,
             global_sem,
@@ -971,7 +986,11 @@ impl Engine {
             }
             let n = attempts_done + 1;
             st.event_j(rid, Some(&path), "attempt", &json!({"n": n}))?;
-            let outcome = if s.kind() == Kind::Run { self.run_cmd(rid, run_dir, s, &path, n, abort) } else { self.agent_attempt(rid, run_dir, s, &path, n, &feedback, abort) };
+            let outcome = match s.kind() {
+                Kind::Run => self.run_cmd(rid, run_dir, s, &path, n, abort),
+                Kind::Decide => self.decide(rid, run_dir, s, &path, n, abort),
+                _ => self.agent_attempt(rid, run_dir, s, &path, n, &feedback, abort),
+            };
             let (mut res, mut fclass, mut reason) = match outcome {
                 Ok(o) => o,
                 Err(Error::Containment(m)) => self.containment_failed(rid, &path, &m)?,
@@ -1220,9 +1239,82 @@ impl Engine {
                 return Ok(v);
             }
         }
+        if let Some(q) = &c.question {
+            let v = retried(&|| {
+                Ok(match self.ask(rid, run_dir, q, path, &format!("check.{n}"), c.timeout, abort)? {
+                    Reply::Answer(_, p) if p >= c.min_probability => Verdict::Pass,
+                    Reply::Answer(_, p) => Verdict::Fail(format!("A decision model did not answer yes to: {}\n(probability of yes {p:.2}, needed {:.2})", q.question, c.min_probability)),
+                    Reply::BadInput(why) => Verdict::Fail(why),
+                    Reply::None(why) => Verdict::None(why),
+                })
+            })?;
+            if !matches!(v, Verdict::Pass) {
+                return Ok(v);
+            }
+        }
         match &c.agent {
             Some(a) => retried(&|| self.check_agent(rid, run_dir, s, c, a, path, n, abort)),
             None => Ok(Verdict::Pass),
+        }
+    }
+
+    /// Ask the decision model one question, once.
+    #[allow(clippy::too_many_arguments)]
+    fn ask(&self, rid: &str, run_dir: &Path, q: &fl::Question, path: &str, tag: &str, timeout: Option<f64>, abort: Option<&dyn Fn() -> bool>) -> R<Reply> {
+        let input = match (&q.input, &q.text) {
+            (Some(f), _) => match std::fs::read(run_dir.join(f)) {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) => return Ok(Reply::BadInput(format!("cannot read {f} to answer the question about it: {}", ag::py_oserror(&e)))),
+            },
+            (_, t) => t.clone().unwrap_or_default(),
+        };
+        if pystrip(&input).is_empty() {
+            return Ok(Reply::BadInput(format!("{} is empty, so the question about it was not asked", q.input.as_deref().unwrap_or("the text"))));
+        }
+        let (mut cmd, stdin) = ag::decision_command(&self.decider, &q.question, &q.choices, &input);
+        if self.decider.provider == "command" {
+            cmd = self.resolve_cmd(&cmd);
+        }
+        let timeout = timeout.filter(|t| *t != 0.0).unwrap_or(60.0);
+        let log = unique(&run_dir.join("logs").join(format!("{}.{tag}.decision.log", pyfmt::safe_name(path))));
+        let r = {
+            let _slot = self.global_sem.as_ref().map(|g| g.acquire());
+            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, &[]), run_dir, timeout, &log, abort)?
+        };
+        let reply = if r.timed_out {
+            Err(format!("timed out after {timeout:.0}s"))
+        } else if r.rc != 0 {
+            Err(format!("exit {}: {}", r.rc, tail(pystrip(&format!("{}\n{}", r.stdout, r.stderr)), 400)))
+        } else {
+            ag::parse_decision(&r.stdout, &q.choices)
+        };
+        let seen = match &reply {
+            Ok((v, p)) => json!({"question": q.question, "answer": v, "probability": p}),
+            Err(e) => json!({"question": q.question, "error": e}),
+        };
+        self.st().event_j(rid, Some(path), "decision", &seen)?;
+        Ok(match reply {
+            Ok((v, p)) => Reply::Answer(v, p),
+            Err(e) => Reply::None(format!("the decision model ({}) gave no answer: {e}", self.decider.provider)),
+        })
+    }
+
+    /// A `[steps.decide]` step: the answer becomes the step's outputs `answer` and `probability`.
+    fn decide(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<Outcome> {
+        let out = clear_outputs(run_dir, path)?;
+        let aborted = || abort.is_some_and(|f| f());
+        let mut t = 1;
+        loop {
+            match self.ask(rid, run_dir, s.decide.as_ref().unwrap(), path, &n.to_string(), s.timeout, abort)? {
+                Reply::Answer(v, p) => {
+                    pyfmt::write_text(&out, &json!({"answer": v, "probability": p}).to_string())?;
+                    return Ok(pass());
+                }
+                Reply::BadInput(why) => return Ok(fail("hard", why)),
+                Reply::None(why) if t >= CHECK_TRIES || aborted() => return Ok(fail("transient", why)),
+                Reply::None(_) => pause(t as f64, &aborted),
+            }
+            t += 1;
         }
     }
 

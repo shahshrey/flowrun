@@ -203,6 +203,46 @@ fn outputs_choose_the_branch_and_reach_later_steps() {
     assert_eq!(std::fs::read_to_string(dir.join("got.txt")).unwrap(), "bug-3");
 }
 
+/// Answers from the input text: "ERR" fails, "UNSURE" is a weak yes, else yes/first choice only if it says "good".
+fn fake_decider(t: &T) {
+    let p = t.script_file("dec", "import json, sys\nq = json.load(sys.stdin)\ni = q['input']\nprint(q['question'], file=sys.stderr)\nif 'ERR' in i: sys.exit(3)\ngood = 'good' in i\nv = q['choices'][0 if good else 1] if q['choices'] else good\nprint(json.dumps({'value': v, 'probability': 0.6 if 'UNSURE' in i else (0.95 if good or q['choices'] else 0.05)}))\n");
+    let a = t.tmp.join("agents").join("agents.toml");
+    std::fs::write(&a, format!("{AGENTS_TOML}[decisions]\nprovider = \"command\"\ncommand = [\"{p}\"]\n")).unwrap();
+}
+
+#[test]
+fn decision_model_checks_a_step() {
+    let t = T::new();
+    fake_decider(&t);
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.check]\nquestion = \"Is it GOOD-Q?\"\ninput = \"out.txt\"\nmin_probability = 0.9\nmax_attempts = 4\n"));
+    t.plan(json!({"a": [{}, {"write": {"out.txt": "bad"}, "require_feedback": "cannot read out.txt"},
+                        {"write": {"out.txt": "good UNSURE"}, "require_feedback": "GOOD-Q"},
+                        {"write": {"out.txt": "good"}, "require_feedback": "needed 0.90"}]}));
+    let (e, rid, s) = t.run("f");
+    let row = e.state().unwrap().step(&rid, "a").unwrap();
+    assert_eq!((s.as_str(), row.attempts), ("passed", 4), "{}", row.reason);
+    // no answer: the work is not blamed and the author is not asked again
+    let t = T::new();
+    fake_decider(&t);
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.check]\nquestion = \"q\"\ntext = \"ERR\"\nmax_attempts = 4\n"));
+    let (e, rid, s) = t.run("f");
+    assert_eq!((s.as_str(), t.steps_called().len()), ("failed", 1));
+    assert!(e.state().unwrap().step(&rid, "a").unwrap().reason.contains("gave no answer: exit 3"));
+}
+
+#[test]
+fn decision_model_chooses_the_branch() {
+    let t = T::new();
+    fake_decider(&t);
+    t.flow("f", &format!("flow = \"f\"\n[vars]\nissue = \"good\"\n[[steps]]\nid = \"d\"\n[steps.decide]\nquestion = \"Which?\"\ntext = \"{{{{issue}}}}\"\nchoices = [\"bug\", \"idea\"]\n\
+        [[steps]]\nid = \"fix\"\nafter = [\"d\"]\nwhen = \"{{{{steps.d.answer}}}} == bug\"\n{AG}\n\
+        [[steps]]\nid = \"plan\"\nafter = [\"d\"]\nwhen = \"{{{{steps.d.answer}}}} == idea\"\n{AG}\n\
+        [[steps]]\nid = \"empty\"\n[steps.decide]\nquestion = \"Any?\"\ntext = \"  \"\n"));
+    let (e, rid, _) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("d", "passed"), ("fix", "passed"), ("plan", "not_needed"), ("empty", "failed")]));
+    assert_eq!(t.steps_called(), ["fix"]);
+}
+
 #[test]
 fn missing_outputs_fail_the_step() {
     let t = T::new();

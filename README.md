@@ -120,9 +120,11 @@ Key step fields:
 - Check: `[steps.check]` decides if the step really passed. The agent sees the check before it starts
   - `command = [...]`: a script that must exit 0. Exit 75 means "could not check"
   - `agent = "reviewer"` + `prompt = "<what to judge>"`: an independent reviewer in a fresh session
-  - With both, the script runs first, so no review is spent on failing tests
-  - `max_attempts = 2`: a rejected attempt runs again with the check's output. A check that gives no verdict (exit 75, reviewer crash) is tried 3 times and does not use up an attempt
+  - `question = "Does the text name the Moon as the main cause?"` + `input = "explainer.md"` (a file in the run directory) or `text = "..."`: a decision model must answer yes, with at least `min_probability` (default 0.5). Use it for one small judgment about a text; it cannot use tools or explain itself
+  - You can combine them. They run from cheap to expensive: script, question, reviewer. The first "no" stops the check
+  - `max_attempts = 2`: a rejected attempt runs again with the check's output. A check that gives no verdict (exit 75, reviewer crash, no answer from the decision model) is tried 3 times and does not use up an attempt
   - `timeout = "30s"`
+- Decide: `[steps.decide]` with `question`, `input` or `text`, and optional `choices = ["bug", "idea"]` asks a decision model. Without `choices` the answer is `true` or `false`. Later steps use `{{steps.<id>.answer}}` and `{{steps.<id>.probability}}`
 - Outputs: `[steps.outputs]` declares values that an agent or run step must report, for example `kind = ["bug", "idea"]` (one of these), `summary = "text"`, or `"number"`, `"boolean"`, `"list"`. The step writes them as one JSON object to `$FLOW_OUTPUTS`; flowrun checks them. A later step uses `{{steps.<id>.kind}}` in its prompt, command, check, `items` or `item_vars`, and must wait for that step
 - When: `when = "{{steps.triage.kind}} == bug"` (or `!=`) runs the step only if it is true. Otherwise its status is `not_needed`, which does not fail the run. A step is also not needed when nothing it waits for was needed
 - Retry: `[steps.retry]` with `max_attempts = 2`, `on_exhausted = "fail" | "continue"`, `backoff = "2s"` (optional exponential backoff)
@@ -130,6 +132,21 @@ Key step fields:
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`
 - Group: `group = "notes"` on each member; `after = ["notes"]` waits for all of them. `on_fail = "stop_group"` on a member skips the rest of the group when it fails
 - Finally: `finally = true` (or `finally = "<group>"` to wait for that group) runs the step even after a failure or an abort
+
+### Decision models
+
+`question` checks and `[steps.decide]` use the GitHub Copilot CLI (`copilot --decision`) with its default
+model. To change that, add `[decisions]` to `agents/agents.toml`:
+
+```toml
+[decisions]
+provider = "command"               # or "copilot", with an optional model = "<decision model id>"
+command = ["scripts/decide.py"]
+```
+
+The command reads `{"question": "...", "choices": [], "input": "..."}` from stdin and prints
+`{"value": true, "probability": 0.97}`. With `choices`, `value` is one of them. For yes/no, `probability`
+is the probability of yes.
 
 ## CLI
 
