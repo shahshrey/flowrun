@@ -594,7 +594,7 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
         None => 50,
     };
     let provider = a.opt("--provider");
-    let cfg = config(provider)?;
+    let mut cfg = config(provider)?;
     match cmd {
         "status" => {
             let st = state::State::open(&cfg.runs_root.join("flowrun.db"))?;
@@ -624,6 +624,13 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
             return Ok(0);
         }
         _ => {}
+    }
+    if matches!(cmd, "resume" | "_exec") && !cfg.provider_forced {
+        // keep the provider that the run was started with
+        if let Some(p) = state::State::open(&cfg.runs_root.join("flowrun.db"))?.forced_provider(&a.pos[0])? {
+            cfg.provider_override = Some(p);
+            cfg.provider_forced = true;
+        }
     }
     let e = Engine::new(cfg)?;
     match cmd {
@@ -683,6 +690,9 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
                     }
                     let n = e.reopen_aborted(&rid)?;
                     out(&format!("abort cleared for {rid}; {n} skipped step(s) re-opened"));
+                }
+                if let Some(p) = e.cfg.provider_override.as_deref().filter(|_| e.cfg.provider_forced) {
+                    st.set_forced_provider(&rid, p)?;
                 }
                 if a.flag("--detach") {
                     let mut args = vec!["_exec".to_string(), rid.clone()];

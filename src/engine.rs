@@ -163,7 +163,7 @@ fn acceptance(c: &fl::Check, resolved: &[String]) -> String {
         out.push_str(&format!("- The answer to this question must be yes{about}: {}\n", q.question));
     }
     if c.agent.is_some() {
-        out.push_str(&format!("- An independent reviewer judges the result: {}\n", c.prompt));
+        out.push_str(&format!("- Afterwards an independent reviewer judges the result. The reviewer (not you) is asked: {}\n", c.prompt));
     }
     out
 }
@@ -411,7 +411,34 @@ impl Engine {
     pub fn load(&self, name_or_path: &str, vars: &[(String, String)], run_dir: &str, run_id: &str) -> R<Flow> {
         let p = Path::new(name_or_path);
         let p = if !name_or_path.is_empty() && p.exists() { p.to_path_buf() } else { self.flow_path(name_or_path)? };
-        fl::load(&p, vars, &self.builtins(run_dir, run_id), Some(&self.agent_names))
+        let f = fl::load(&p, vars, &self.builtins(run_dir, run_id), Some(&self.agent_names))?;
+        self.check_threads(&f.steps, &f.name, &mut HashMap::new())?;
+        Ok(f)
+    }
+
+    fn forced_provider(&self) -> Option<&str> {
+        self.cfg.provider_override.as_deref().filter(|_| self.cfg.provider_forced)
+    }
+
+    /// An agent with the CLI, model, effort and context that a step (or its reviewer) runs it with.
+    fn spec_for(&self, agent: &str, cli: &fl::Cli) -> Option<AgentSpec> {
+        Some(ag::for_step(self.agent(agent)?, cli, self.cfg.home_cfg.provider.as_deref(), self.forced_provider(), &self.providers))
+    }
+
+    /// One CLI cannot continue another CLI's conversation.
+    fn check_threads(&self, steps: &[Step], flow: &str, seen: &mut HashMap<(String, String), (String, String)>) -> R<()> {
+        for s in steps {
+            if let (Some(a), Some(t)) = (s.agent(), s.thread()) {
+                let provider = self.spec_for(a, &s.cli).map(|x| x.provider).unwrap_or_default();
+                let first = seen.entry((a.into(), t.into())).or_insert((s.id.clone(), provider.clone()));
+                if first.1 != provider {
+                    return Err(Error::Flow(format!("{flow}: steps {} ({}) and {} ({provider}) share thread {}, but a conversation cannot move to another CLI",
+                                                   first.0, first.1, s.id, repr(t))));
+                }
+            }
+            self.check_threads(&s.loop_steps, flow, seen)?;
+        }
+        Ok(())
     }
 
     /// $FLOW_DONE: outcome.py next to the exe, else a copy materialized under the runs root.
@@ -490,6 +517,9 @@ impl Engine {
         let _lock = FileLock::acquire(&self.cfg.runs_root.join(".locks").join(format!("{rid}.create.lock")))?;
         let st = self.state()?;
         st.reserve_run(&rid, &f.name, &vars_j, &run_dir_s, parent, parent_step, item_index)?;
+        if let Some(p) = self.forced_provider() {
+            st.set_forced_provider(&rid, p)?;
+        }
         if run_dir.is_dir() {
             if run_id.is_none() {
                 return Err(Error::Exists(format!("{}: {}", if cfg!(windows) { "[WinError 183] Cannot create a file when that file already exists" } else { "[Errno 17] File exists" }, repr(&run_dir_s))));
@@ -781,7 +811,7 @@ impl Engine {
                         progressed = true;
                         continue;
                     }
-                    if let Some(why) = self.not_needed(rid, run_dir, s, prefix, &needs)? {
+                    if let Some(why) = self.not_needed(rid, s, prefix, &needs)? {
                         self.finish(rid, &path, "not_needed", &[F::Reason(why)])?;
                         stat.insert(s.id.clone(), "not_needed".into());
                         progressed = true;
@@ -893,55 +923,61 @@ impl Engine {
 
     /// Fill in `{{steps.<id>.<output>}}`. The nearest step with that id wins, from the step's own
     /// list outwards; a step that did not pass (for example not needed) has empty values.
-    fn render(&self, rid: &str, run_dir: &Path, prefix: &str, text: &str) -> R<String> {
-        fl::render_refs(text, &mut |id, name| {
-            let all = self.st().step_statuses(rid)?;
-            let mut pre = prefix;
-            let path = loop {
-                let p = format!("{pre}{id}");
-                if all.contains_key(&p) {
-                    break p;
-                }
-                if pre.is_empty() {
-                    return Err(Error::Other(format!("no step {} to read {name} from", repr(id))));
-                }
-                pre = pre[..pre.len() - 1].rfind('/').map_or("", |i| &pre[..=i]);
-            };
-            if all[&path] != "passed" {
-                return Ok(String::new());
-            }
-            let text = std::fs::read_to_string(outputs_file(run_dir, &path))?;
-            let d: J = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| Error::Other(format!("outputs of {path}: {e}")))?;
-            match d.get(name) {
-                Some(J::String(s)) => Ok(s.clone()),
-                Some(v) => Ok(v.to_string()),
-                None => Err(Error::Other(format!("step {path} has no output {}", repr(name)))),
-            }
-        })
+    fn render(&self, rid: &str, prefix: &str, text: &str) -> R<String> {
+        fl::render_refs(text, &mut |id, name| self.output(rid, prefix, id, name))
     }
 
-    fn render_step(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str) -> R<Step> {
+    fn output(&self, rid: &str, prefix: &str, id: &str, name: &str) -> R<String> {
+        let all = self.st().step_statuses(rid)?;
+        let mut pre = prefix;
+        let path = loop {
+            let p = format!("{pre}{id}");
+            if all.contains_key(&p) {
+                break p;
+            }
+            if pre.is_empty() {
+                return Err(Error::Other(format!("no step {} to read {name} from", repr(id))));
+            }
+            pre = pre[..pre.len() - 1].rfind('/').map_or("", |i| &pre[..=i]);
+        };
+        if all[&path] != "passed" {
+            return Ok(String::new());
+        }
+        let d: J = serde_json::from_str(&self.st().outputs(rid, &path)?).map_err(|e| Error::Other(format!("outputs of {path}: {e}")))?;
+        match d.get(name) {
+            Some(J::String(s)) => Ok(s.clone()),
+            Some(v) => Ok(v.to_string()),
+            None => Err(Error::Other(format!("step {path} has no output {}", repr(name)))),
+        }
+    }
+
+    fn render_step(&self, rid: &str, s: &Step, prefix: &str) -> R<Step> {
         let mut s = s.clone();
+        // run_for_each fills item_vars together with the item's {fields}
+        let item_vars = s.for_each.as_mut().map(|f| std::mem::take(&mut f.item_vars));
         for t in s.texts_mut() {
-            *t = self.render(rid, run_dir, prefix, t)?;
+            *t = self.render(rid, prefix, t)?;
+        }
+        if let (Some(f), Some(v)) = (&mut s.for_each, item_vars) {
+            f.item_vars = v;
         }
         Ok(s)
     }
 
     /// Why this ready step need not run, if so.
-    fn not_needed(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, needs: &[&str]) -> R<Option<String>> {
+    fn not_needed(&self, rid: &str, s: &Step, prefix: &str, needs: &[&str]) -> R<Option<String>> {
         if !s.is_finally() && !needs.is_empty() && needs.iter().all(|n| *n == "not_needed") {
             return Ok(Some("nothing it waits for was needed".into()));
         }
         let Some(w) = &s.when else { return Ok(None) };
-        let left = self.render(rid, run_dir, prefix, &w.left)?;
-        let right = self.render(rid, run_dir, prefix, &w.right)?;
+        let left = self.render(rid, prefix, &w.left)?;
+        let right = self.render(rid, prefix, &w.right)?;
         Ok(((left == right) != w.equal).then(|| format!("when {} is false ({} vs {})", w.text(), repr(head(&left, 100)), repr(head(&right, 100)))))
     }
 
     fn run_step_safe(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, feedback: &str) -> R<()> {
         let path = format!("{prefix}{}", s.id);
-        let r = self.render_step(rid, run_dir, s, prefix).and_then(|s| self.run_step(rid, run_dir, &s, prefix, feedback));
+        let r = self.render_step(rid, s, prefix).and_then(|s| self.run_step(rid, run_dir, &s, prefix, feedback));
         if let Err(e) = r {
             let st = self.st();
             st.event(rid, Some(&path), "engine_error", &format!("Traceback: {e}"))?;
@@ -986,13 +1022,16 @@ impl Engine {
         let probe = self.abort_probe(rid, s);
         let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);
         let aborted = || abort.is_some_and(|f| f());
+        let mut resume_check = s.check.is_some() && row.phase == "check"; // stopped while the finished work was judged
         while attempts_done < max_att {
             if aborted() {
                 return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
             }
             let n = attempts_done + 1;
-            st.event_j(rid, Some(&path), "attempt", &json!({"n": n}))?;
+            let work_done = std::mem::take(&mut resume_check);
+            st.event_j(rid, Some(&path), if work_done { "check_resumed" } else { "attempt" }, &json!({"n": n}))?;
             let outcome = match s.kind() {
+                _ if work_done => Ok(pass()),
                 Kind::Run => self.run_cmd(rid, run_dir, s, &path, n, abort),
                 Kind::Decide => self.decide(rid, run_dir, s, &path, n, abort),
                 _ => self.agent_attempt(rid, run_dir, s, &path, n, &feedback, abort),
@@ -1005,12 +1044,17 @@ impl Engine {
             if res != "pass" && aborted() {
                 return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
             }
-            if res == "pass" && !s.outputs.is_empty() {
-                if let Err(why) = read_outputs(&outputs_file(run_dir, &path), &s.outputs) {
-                    (res, fclass, reason) = fail("transient", why);
+            if res == "pass" && !work_done && !s.outputs.is_empty() {
+                match read_outputs(&outputs_file(run_dir, &path), &s.outputs) {
+                    Ok(d) => st.update_step(rid, &path, &[F::Outputs(J::Object(d).to_string())])?,
+                    Err(why) => {
+                        feedback = why.clone();
+                        (res, fclass, reason) = fail("transient", why);
+                    }
                 }
             }
             if res == "pass" && s.check.is_some() {
+                st.update_step(rid, &path, &[F::Phase("check")])?;
                 let r = match self.check(rid, run_dir, s, &path, n, abort) {
                     Ok(x) => Some(x),
                     Err(Error::Containment(m)) => {
@@ -1031,7 +1075,7 @@ impl Engine {
                     };
                     checks_done += 1;
                     if ok {
-                        return self.finish(rid, &path, "passed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Outcome("pass"),
+                        return self.finish(rid, &path, "passed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("pass"),
                                                                    F::Feedback(String::new()), F::FailureClass(String::new()), F::Reason(String::new())]);
                     }
                     res = "fail".into();
@@ -1048,7 +1092,7 @@ impl Engine {
             last_reason = reason.clone();
             last_class = fclass.clone();
             let fb = if feedback.is_empty() { reason.clone() } else { feedback.clone() };
-            let fields = [F::Attempts(n), F::CheckAttempts(checks_done), F::Outcome("fail"), F::FailureClass(fclass.clone()),
+            let fields = [F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("fail"), F::FailureClass(fclass.clone()),
                           F::Reason(head(&reason, 1000).to_string()), F::Feedback(tail(&fb, 6000).to_string())];
             if fclass == "hard" || attempts_done >= max_att {
                 return self.finish(rid, &path, if soft { "soft_failed" } else { "failed" }, &fields);
@@ -1080,10 +1124,9 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn agent_attempt(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, feedback: &str,
                      abort: Option<&dyn Fn() -> bool>) -> R<Outcome> {
-        let Some(spec) = s.agent().and_then(|a| self.agent(a)) else {
+        let Some(spec) = &s.agent().and_then(|a| self.spec_for(a, &s.cli)) else {
             return Ok(fail("hard", format!("unknown agent {}", s.agent().map(repr).unwrap_or("None".into()))));
         };
-        let spec = &ag::for_step(spec, &s.cli, self.cfg.home_cfg.provider.as_deref(), self.cfg.provider_forced, &self.providers);
         let st = self.st();
         let grp = s.thread().unwrap_or("").to_string();
         let logs = run_dir.join("logs");
@@ -1109,9 +1152,9 @@ impl Engine {
             None => s.prompt.clone(),
         };
         let task = if s.outputs.is_empty() { task } else { format!("{}{}", pystrip(&task), outputs_request(&s.outputs)) };
-        let outputs = clear_outputs(run_dir, path)?;
         let mut res: Option<ag::AgentResult> = None;
         for fresh_retry in [false, true] {
+            let outputs = clear_outputs(run_dir, path)?;
             let prompt = ag::build_prompt(spec, &s.title, &task, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
             let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(&outcome_file)), ("FLOW_OUTPUTS", posix(pstr(&outputs)))]);
             let workdir = run_dir.join("work");
@@ -1250,7 +1293,7 @@ impl Engine {
         if let Some(q) = &c.question {
             let v = retried(&|| {
                 Ok(match self.ask(rid, run_dir, q, path, &format!("check.{n}"), c.timeout, abort)? {
-                    Reply::Answer(_, p) if p >= c.min_probability => Verdict::Pass,
+                    Reply::Answer(J::Bool(true), p) if p >= c.min_probability => Verdict::Pass,
                     Reply::Answer(_, p) => Verdict::Fail(format!("A decision model did not answer yes to: {}\n(probability of yes {p:.2}, needed {:.2})", q.question, c.min_probability)),
                     Reply::BadInput(why) => Verdict::Fail(why),
                     Reply::None(why) => Verdict::None(why),
@@ -1338,11 +1381,12 @@ impl Engine {
         review.thread = None;
         review.check = None;
         if !s.outputs.is_empty() {
-            let values = std::fs::read_to_string(outputs_file(run_dir, path))?;
+            let values = self.st().outputs(rid, path)?;
             review.prompt.push_str(&format!("\n### Values the other agent reported\n{}\n", pystrip(&values)));
             review.outputs = vec![];
         }
-        review.timeout = c.timeout;
+        // next to a script or a question, `timeout` is their limit; the reviewer has its agent's own
+        review.timeout = c.timeout.filter(|_| c.command.is_empty() && c.question.is_none());
         let (res, class, reason) = self.agent_attempt(rid, run_dir, &review, &format!("{path}.check"), n, "", abort)?;
         let v = match (res.as_str(), class.as_str()) {
             ("pass", _) => Verdict::Pass,
@@ -1354,9 +1398,10 @@ impl Engine {
         Ok(v)
     }
 
-    /// The step's work may be fine, but nothing could judge it: fail it with that reason.
+    /// The step's work may be fine, but nothing could judge it: fail it with that reason. "hard", so
+    /// that a loop around it does not do all the work again.
     fn no_verdict(&self, rid: &str, path: &str, n: i64, checks_done: i64, why: &str) -> R<()> {
-        self.finish(rid, path, "failed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("fail"), F::FailureClass("transient".into()),
+        self.finish(rid, path, "failed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("fail"), F::FailureClass("hard".into()),
                                            F::Reason(head(&format!("the check gave no verdict after {CHECK_TRIES} tries: {why}"), 1000).to_string())])
     }
 
@@ -1540,7 +1585,7 @@ impl Engine {
         for item in &items {
             let mut v = vec![];
             for (k, t) in &fe.item_vars {
-                match fill(t, item) {
+                match fl::render_parts(t, &mut |x| fill(x, item).map_err(Error::Other), &mut |id, name| self.output(rid, prefix, id, name)) {
                     Ok(x) => v.push((k.clone(), x)),
                     Err(e) => return self.finish(rid, &path, "failed", &hard(format!("for_each: {e}"))),
                 }

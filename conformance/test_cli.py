@@ -1401,6 +1401,24 @@ class SessionsEnv(Base):
             self.assertEqual(p.returncode, 0, f"{prov}: {p.out}")
             p = self.cli("show", "s", env={"FLOW_PROVIDER": prov})
             self.assertEqual(p.returncode, 0, f"env {prov}: {p.out}")
+        # a thread stays on one CLI, whoever names it
+        self.flow("th", """
+            flow = "th"
+            [[steps]]
+            id = "a"
+            agent = "worker"
+            thread = "t"
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            agent = "worker"
+            thread = "t"
+            provider = "codex"
+        """)
+        p = self.cli("show", "th", env={"FLOW_PROVIDER": ""})
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("a conversation cannot move to another CLI", p.stderr)
+        self.assertEqual(self.cli("show", "th", "--provider", "codex").returncode, 0)
         # flowrun.toml provider key works and invalid provider fails exit 2
         (self.home / "flowrun.toml").write_text('provider = "codex"\n', encoding="utf-8")
         p = self.cli("show", "s")

@@ -47,8 +47,11 @@ const CODEX_LONG_CONTEXT: i64 = 9_000_000;
 pub struct AgentSpec {
     pub name: String,
     pub provider: String,
-    /// What agents.toml says, before --provider, FLOW_PROVIDER or flowrun.toml.
-    pub configured_provider: String,
+    /// What agents.toml says about this agent itself, before any override.
+    pub own_provider: String,
+    pub own_model: String,
+    pub own_effort: String,
+    pub own_context: String,
     pub role: String,
     pub model: String,
     pub effort: String,
@@ -67,7 +70,10 @@ impl AgentSpec {
         AgentSpec {
             name: name.into(),
             provider: provider.into(),
-            configured_provider: provider.into(),
+            own_provider: provider.into(),
+            own_model: String::new(),
+            own_effort: String::new(),
+            own_context: String::new(),
             role: role.into(),
             model: String::new(),
             effort: String::new(),
@@ -150,29 +156,8 @@ pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_o
             if !role_file.exists() {
                 return Err(Error::Other(format!("agent {name}: role prompt {} missing", role_file.display())));
             }
-            let configured_provider = tget(&merged, "provider").map(crate::flow::tstr).unwrap_or_else(|| "claude".into());
-            let provider = match provider_override.filter(|s| !s.is_empty()) {
-                Some(p) => p.to_string(),
-                None => configured_provider.clone(),
-            };
-            check_provider_policy(&provider, None)?; // fail before any run row exists
-            let switched = provider != configured_provider;
-            let prov = providers.get(&provider).and_then(|v| v.as_table()).unwrap_or(&empty);
-            let pick = |k: &str| -> String {
-                if switched {
-                    if truthy(prov.get(k)) {
-                        crate::flow::tstr(&prov[k])
-                    } else {
-                        String::new()
-                    }
-                } else if truthy(merged.get(k)) {
-                    crate::flow::tstr(&merged[k])
-                } else if truthy(prov.get(k)) {
-                    crate::flow::tstr(&prov[k])
-                } else {
-                    String::new()
-                }
-            };
+            let own_provider = tget(&merged, "provider").map(crate::flow::tstr).unwrap_or_else(|| "claude".into());
+            let own = |k: &str| merged.get(k).filter(|v| truthy(Some(*v))).map(crate::flow::tstr).unwrap_or_default();
             let role = std::fs::read(&role_file)?;
             let role = String::from_utf8(role).map_err(|e| Error::Other(format!("{}: {e}", role_file.display())))?;
             let budget = if truthy(merged.get("max_budget_usd")) { tnum(merged.get("max_budget_usd"), 0.0)? } else { 0.0 };
@@ -180,18 +165,21 @@ pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_o
             if max_parallel < 1 {
                 return Err(Error::Other(format!("agent {name}: max_parallel must be at least 1, got {max_parallel}")));
             }
-            let context = pick("context");
-            if !context.is_empty() {
-                check_context(&context, &format!("agent {name}"))?;
+            let own_context = own("context");
+            if !own_context.is_empty() {
+                check_context(&own_context, &format!("agent {name}"))?;
             }
-            out.push(AgentSpec {
+            let spec = AgentSpec {
                 name: name.clone(),
-                provider: provider.clone(),
-                configured_provider: configured_provider.clone(),
+                provider: String::new(),
+                own_provider,
+                own_model: own("model"),
+                own_effort: own("effort"),
+                own_context,
                 role: pyfmt::universal_newlines(role),
-                model: pick("model"),
-                effort: pick("effort"),
-                context,
+                model: String::new(),
+                effort: String::new(),
+                context: String::new(),
                 max_parallel,
                 timeout: tnum(merged.get("timeout_s"), 3600.0)?,
                 max_budget_usd: budget,
@@ -199,8 +187,11 @@ pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_o
                     Some(c) if !c.is_empty() => c.to_vec(),
                     _ => str_list(merged.get("command")),
                 },
-                extra_args: str_list(prov.get("args")),
-            });
+                extra_args: vec![],
+            };
+            let spec = for_step(&spec, &Default::default(), None, provider_override.filter(|s| !s.is_empty()), providers);
+            check_provider_policy(&spec.provider, None)?; // fail before any run row exists
+            out.push(spec);
         }
     }
     Ok(out)
@@ -225,31 +216,29 @@ pub const PROTOCOL: &str = "## How this step works (flowrun)
 - Never run wide filesystem searches (find /, find ~, a whole drive); use the paths the step gives.
 ";
 
-/// The agent as one step runs it. `project` is flowrun.toml's provider. When --provider or
-/// FLOW_PROVIDER forces a CLI (`forced`), a model written for another CLI is dropped.
-pub fn for_step(spec: &AgentSpec, cli: &crate::flow::Cli, project: Option<&str>, forced: bool, providers: &toml::Table) -> AgentSpec {
-    let unforced = if forced { project.unwrap_or(&spec.configured_provider) } else { &spec.provider };
-    let wanted = cli.provider.as_deref().unwrap_or(unforced);
+/// The agent as one step runs it. The CLI is `forced` (--provider, FLOW_PROVIDER), else the step's,
+/// else the project's (flowrun.toml), else the agent's own. A model or effort counts only for the CLI
+/// it was written for; `context` means the same for every CLI.
+pub fn for_step(spec: &AgentSpec, cli: &crate::flow::Cli, project: Option<&str>, forced: Option<&str>, providers: &toml::Table) -> AgentSpec {
+    let planned = cli.provider.as_deref().or(project).unwrap_or(&spec.own_provider);
+    let provider = forced.unwrap_or(planned);
+    let section = providers.get(provider).and_then(|v| v.as_table());
+    let from = |k: &str| section.and_then(|t| t.get(k)).filter(|v| truthy(Some(*v))).map(crate::flow::tstr).unwrap_or_default();
+    let pick = |step: &Option<String>, own: &str, k: &str| match step {
+        Some(v) if provider == planned => v.clone(),
+        _ if provider == spec.own_provider && !own.is_empty() => own.to_string(),
+        _ => from(k),
+    };
     let mut out = spec.clone();
-    if wanted != spec.provider {
-        if forced {
-            return out;
-        }
-        let empty = toml::Table::new();
-        let t = providers.get(wanted).and_then(|v| v.as_table()).unwrap_or(&empty);
-        let text = |k: &str| t.get(k).map(crate::flow::tstr).unwrap_or_default();
-        (out.provider, out.model, out.effort, out.context) = (wanted.to_string(), text("model"), text("effort"), text("context"));
-        out.extra_args = str_list(t.get("args"));
-    }
-    if let Some(m) = &cli.model {
-        out.model = m.clone();
-    }
-    if let Some(e) = &cli.effort {
-        out.effort = e.clone();
-    }
-    if let Some(c) = &cli.context {
-        out.context = c.clone();
-    }
+    out.provider = provider.to_string();
+    out.model = pick(&cli.model, &spec.own_model, "model");
+    out.effort = pick(&cli.effort, &spec.own_effort, "effort");
+    out.context = match &cli.context {
+        Some(c) => c.clone(),
+        None if !spec.own_context.is_empty() => spec.own_context.clone(),
+        None => from("context"),
+    };
+    out.extra_args = str_list(section.and_then(|t| t.get("args")));
     out
 }
 
@@ -257,7 +246,13 @@ pub fn for_step(spec: &AgentSpec, cli: &crate::flow::Cli, project: Option<&str>,
 pub fn load_providers(agents_dir: &Path) -> R<toml::Table> {
     let p = agents_dir.join("agents.toml");
     let cfg: toml::Table = toml::from_str(&std::fs::read_to_string(&p)?).map_err(|e| Error::Other(format!("{}: {e}", p.display())))?;
-    Ok(cfg.get("providers").and_then(|v| v.as_table()).cloned().unwrap_or_default())
+    let all = cfg.get("providers").and_then(|v| v.as_table()).cloned().unwrap_or_default();
+    for (name, t) in &all {
+        if let Some(c) = t.get("context") {
+            check_context(&crate::flow::tstr(c), &format!("agents.toml [providers.{name}]"))?;
+        }
+    }
+    Ok(all)
 }
 
 /// agents.toml `[decisions]`: who answers decision questions. `--provider` does not change it.
@@ -293,11 +288,12 @@ pub fn load_decider(agents_dir: &Path) -> R<Decider> {
 
 /// (argv, stdin) for one question. A command gets {question, choices, input} as JSON.
 pub fn decision_command(d: &Decider, question: &str, choices: &[String], input: &str) -> (Vec<String>, String) {
+    let question = &question.split_whitespace().collect::<Vec<_>>().join(" "); // an inserted output may have line breaks
     if d.provider == "command" {
         return (d.command.clone(), serde_json::json!({"question": question, "choices": choices, "input": input}).to_string());
     }
     let kind = if choices.is_empty() { "boolean" } else { "choice" };
-    let mut cmd: Vec<String> = ["copilot", "-p", question, "--decision", kind, "--output-format", "json", "--no-auto-update"].iter().map(|s| s.to_string()).collect();
+    let mut cmd: Vec<String> = ["copilot", "-p", question.as_str(), "--decision", kind, "--output-format", "json", "--no-auto-update"].iter().map(|s| s.to_string()).collect();
     for c in choices {
         cmd.extend(["--choice".into(), c.clone()]);
     }
@@ -311,7 +307,7 @@ pub fn decision_command(d: &Decider, question: &str, choices: &[String], input: 
 /// For yes/no the probability is that of yes; for a choice, that of the chosen one.
 pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), String> {
     let d = std::iter::once(stdout).chain(stdout.lines().rev())
-        .find_map(|l| serde_json::from_str::<J>(l).ok().filter(|v| v.is_object()))
+        .find_map(|l| serde_json::from_str::<J>(l).ok().filter(|v| v.get("value").is_some() || v.get("answer").is_some_and(J::is_object)))
         .ok_or("it printed no JSON answer")?;
     let a = d.get("answer").filter(|a| a.is_object()).unwrap_or(&d);
     let value = a.get("value").cloned().unwrap_or(J::Null);
@@ -319,7 +315,8 @@ pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), Stri
     if !known {
         return Err(format!("unexpected answer {value}"));
     }
-    let listed = || a.get("probabilities")?.as_array()?.iter().find(|p| p.get("value") == Some(&value))?.get("probability")?.as_f64();
+    let of = |v: &J| a.get("probabilities")?.as_array()?.iter().find(|p| p.get("value") == Some(v))?.get("probability")?.as_f64();
+    let listed = || if choices.is_empty() { of(&J::Bool(true)).or_else(|| Some(1.0 - of(&J::Bool(false))?)) } else { of(&value) };
     match a.get("probability").and_then(|p| p.as_f64()).or_else(listed) {
         Some(p) if (0.0..=1.0).contains(&p) => Ok((value, p)),
         _ => Err("the answer has no probability from 0 to 1".into()),
@@ -935,7 +932,10 @@ pub fn run_agent(spec: &AgentSpec, prompt: &str, session_id: Option<&str>, env: 
     pyfmt::write_text(&pf, prompt)?;
     let t = timeout.filter(|t| *t != 0.0).unwrap_or(spec.timeout);
     let r = run_process(&cmd, stdin.as_deref(), env, cwd, t, log_path, abort_check)?;
-    let (got, cost, summary) = parse_result(spec, &r.stdout);
+    let (got, cost, mut summary) = parse_result(spec, &r.stdout);
+    if pystrip(&summary).is_empty() {
+        summary = tail(pystrip(&r.stderr), 1500).to_string(); // some CLIs explain a failure only there
+    }
     Ok(AgentResult {
         rc: r.rc,
         session_id: Some(got.filter(|s| !s.is_empty()).unwrap_or(sid)),
@@ -1002,10 +1002,14 @@ mod tests {
         let base = load_agents(&d, None, None).unwrap().remove(0);
         let pm = |s: &AgentSpec| (s.provider.clone(), s.model.clone(), s.effort.clone());
         let is = |p: &str, m: &str, e: &str| (p.to_string(), m.to_string(), e.to_string());
-        assert_eq!(pm(&for_step(&base, &cli("", ""), None, false, &provs)), is("claude", "claude-model", ""));
-        assert_eq!(pm(&for_step(&base, &cli("", "mine"), None, false, &provs)), is("claude", "mine", ""));
-        assert_eq!(pm(&for_step(&base, &cli("codex", ""), None, false, &provs)), is("codex", "codex-model", "high"));
-        assert_eq!(pm(&for_step(&base, &cli("copilot", "mine"), None, false, &provs)), is("copilot", "mine", "medium"));
+        assert_eq!(pm(&for_step(&base, &cli("", ""), None, None, &provs)), is("claude", "claude-model", ""));
+        assert_eq!(pm(&for_step(&base, &cli("", "mine"), None, None, &provs)), is("claude", "mine", ""));
+        assert_eq!(pm(&for_step(&base, &cli("codex", ""), None, None, &provs)), is("codex", "codex-model", "high"));
+        assert_eq!(pm(&for_step(&base, &cli("copilot", "mine"), None, None, &provs)), is("copilot", "mine", "medium"));
+        // the project says codex, the step goes back to the agent's own CLI: the agent's own model counts
+        assert_eq!(pm(&for_step(&base, &cli("claude", ""), Some("codex"), None, &provs)), is("claude", "claude-model", ""));
+        let long = crate::flow::Cli { context: Some("long".into()), ..cli("claude", "mine") };
+        assert_eq!(for_step(&base, &long, None, Some("codex"), &provs).context, "long");
         // one word for a long context, three ways to ask for it
         let args = |p: &str, m: &str, c: &str| {
             let mut s = AgentSpec::new("a", p, "r");
@@ -1020,10 +1024,10 @@ mod tests {
         assert!(args("copilot", "", "default").contains("--context default"));
         // forced to codex: only a model written for codex survives
         let forced = load_agents(&d, Some("codex"), None).unwrap().remove(0);
-        assert_eq!(pm(&for_step(&forced, &cli("copilot", "mine"), None, true, &provs)), is("codex", "codex-model", "high"));
-        assert_eq!(pm(&for_step(&forced, &cli("", "mine"), None, true, &provs)), is("codex", "codex-model", "high"));
-        assert_eq!(pm(&for_step(&forced, &cli("codex", "mine"), None, true, &provs)), is("codex", "mine", "high"));
-        assert_eq!(pm(&for_step(&forced, &cli("", "mine"), Some("codex"), true, &provs)), is("codex", "mine", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("copilot", "mine"), None, Some("codex"), &provs)), is("codex", "codex-model", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("", "mine"), None, Some("codex"), &provs)), is("codex", "codex-model", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("codex", "mine"), None, Some("codex"), &provs)), is("codex", "mine", "high"));
+        assert_eq!(pm(&for_step(&forced, &cli("", "mine"), Some("codex"), Some("codex"), &provs)), is("codex", "mine", "high"));
         // decisions: Copilot without a model unless one is set
         let dec = load_decider(&d).unwrap();
         let (cmd, stdin) = decision_command(&dec, "Is it?", &[], "text");
@@ -1031,6 +1035,8 @@ mod tests {
         let ab = ["a".to_string(), "b".to_string()];
         assert_eq!(parse_decision("noise\n{\"answer\":{\"value\":\"b\",\"probabilities\":[{\"probability\":0.9,\"value\":\"b\"}]}}\n", &ab), Ok((J::from("b"), 0.9)));
         assert_eq!(parse_decision("{\"value\": false, \"probability\": 0.1}", &[]), Ok((J::from(false), 0.1)));
+        let no = "{\"type\":\"x\",\"answer\":{\"value\":false,\"probabilities\":[{\"value\":true,\"probability\":0.02},{\"value\":false,\"probability\":0.98}]}}\n{\"type\":\"usage\"}\n";
+        assert_eq!(parse_decision(no, &[]), Ok((J::from(false), 0.02)), "the probability is always that of yes");
         for bad in ["", "yes", "{\"value\": \"c\", \"probability\": 1}", "{\"value\": \"a\"}", "{\"value\": \"a\", \"probability\": 7}"] {
             assert!(parse_decision(bad, &ab).is_err(), "{bad}");
         }

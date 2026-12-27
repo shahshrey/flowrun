@@ -16,12 +16,14 @@ pub const SCHEMA: &str = "
 create table if not exists runs (
   id text primary key, flow text not null, vars text not null, parent text,
   parent_step text, item_index integer, run_dir text not null, status text not null,
-  created real not null, updated real not null, reason text default '', abort integer default 0
+  created real not null, updated real not null, reason text default '', abort integer default 0,
+  provider text default ''
 );
 create table if not exists steps (
   run text not null, path text not null, status text not null, attempts integer default 0,
   check_attempts integer default 0, outcome text default '', failure_class text default '',
   reason text default '', feedback text default '', phase text default '', started real, finished real,
+  outputs text default '',
   primary key (run, path)
 );
 create table if not exists sessions (
@@ -148,6 +150,7 @@ pub enum F {
     FailureClass(String),
     Reason(String),
     Feedback(String),
+    Outputs(String),
     Phase(&'static str),
     Started(Option<f64>),
     Finished(Option<f64>),
@@ -163,6 +166,7 @@ impl F {
             F::FailureClass(_) => "failure_class",
             F::Reason(_) => "reason",
             F::Feedback(_) => "feedback",
+            F::Outputs(_) => "outputs",
             F::Phase(_) => "phase",
             F::Started(_) => "started",
             F::Finished(_) => "finished",
@@ -171,7 +175,7 @@ impl F {
     fn val(&self) -> Val {
         match self {
             F::Status(s) | F::Outcome(s) | F::Phase(s) => Val::from(*s),
-            F::StatusS(s) | F::FailureClass(s) | F::Reason(s) | F::Feedback(s) => Val::from(s.as_str()),
+            F::StatusS(s) | F::FailureClass(s) | F::Reason(s) | F::Feedback(s) | F::Outputs(s) => Val::from(s.as_str()),
             F::Attempts(i) | F::CheckAttempts(i) => Val::Int(*i),
             F::Started(f) | F::Finished(f) => Val::from(*f),
         }
@@ -246,6 +250,12 @@ impl State {
                 )));
             }
             c.exec(SCHEMA)?;
+            for (table, col) in [("runs", "provider"), ("steps", "outputs")] {
+                // a database made by 0.1.0
+                if !c.query(&format!("pragma table_info({table})"), &[])?.iter().any(|r| r[1].s() == col) {
+                    c.exec(&format!("alter table {table} add column {col} text default ''"))?;
+                }
+            }
             c.exec("pragma user_version = 1")?;
             Ok(())
         })?;
@@ -490,9 +500,27 @@ impl State {
         Ok(())
     }
 
-    /// A new loop pass: every step below prefix ('loop/') back to a clean pending.
+    /// The checked outputs of a step (a JSON object), or "".
+    pub fn outputs(&self, rid: &str, path: &str) -> R<String> {
+        Ok(self.q("select outputs from steps where run = ? and path = ?", &[rid.into(), path.into()])?.first().map(|r| r[0].s()).unwrap_or_default())
+    }
+
+    /// The provider that --provider or FLOW_PROVIDER forced on this run, so that a resume keeps it.
+    pub fn forced_provider(&self, rid: &str) -> R<Option<String>> {
+        Ok(self.q("select provider from runs where id = ?", &[rid.into()])?.first().map(|r| r[0].s()).filter(|p| !p.is_empty()))
+    }
+
+    pub fn set_forced_provider(&self, rid: &str, provider: &str) -> R<()> {
+        self.w("update runs set provider = ? where id = ?", &[provider.into(), rid.into()])?;
+        Ok(())
+    }
+
+    /// A new loop pass: the loop's own steps back to a clean pending. Rows of deeper steps go away:
+    /// an inner loop that is not needed this time must not leave them unfinished.
     pub fn reset_subtree(&self, rid: &str, prefix: &str) -> R<()> {
-        self.w("update steps set status = 'pending', attempts = 0, check_attempts = 0, outcome = '', failure_class = '', reason = '', feedback = '', phase = '', started = null, finished = null where run = ? and substr(path, 1, ?) = ?",
+        let n: Val = (prefix.chars().count() as i64).into();
+        self.w("delete from steps where run = ? and substr(path, 1, ?) = ? and instr(substr(path, ? + 1), '/') > 0", &[rid.into(), n.clone(), prefix.into(), n])?;
+        self.w("update steps set status = 'pending', attempts = 0, check_attempts = 0, outcome = '', failure_class = '', reason = '', feedback = '', phase = '', outputs = '', started = null, finished = null where run = ? and substr(path, 1, ?) = ?",
                &[rid.into(), (prefix.chars().count() as i64).into(), prefix.into()])?;
         Ok(())
     }

@@ -290,12 +290,17 @@ impl When {
 
 /// Replace every `{{steps.<id>.<output>}}`. Values are inserted as they are, never expanded again.
 pub fn render_refs(text: &str, value: &mut dyn FnMut(&str, &str) -> R<String>) -> R<String> {
+    render_parts(text, &mut |t| Ok(t.to_string()), value)
+}
+
+/// The same, with the text between the references going through `literal`.
+pub fn render_parts(text: &str, literal: &mut dyn FnMut(&str) -> R<String>, value: &mut dyn FnMut(&str, &str) -> R<String>) -> R<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("{{") {
         let inner = &rest[i + 2..];
         if !inner.trim_start().starts_with("steps.") {
-            out.push_str(&rest[..i + 2]);
+            out.push_str(&literal(&rest[..i + 2])?);
             rest = inner;
             continue;
         }
@@ -307,11 +312,11 @@ pub fn render_refs(text: &str, value: &mut dyn FnMut(&str, &str) -> R<String>) -
         let [_, id, output] = parts[..] else {
             return ferr(format!("bad placeholder {{{{{name}}}}}: write {{{{steps.<step id>.<output>}}}}"));
         };
-        out.push_str(&rest[..i]);
+        out.push_str(&literal(&rest[..i])?);
         out.push_str(&value(id, output)?);
         rest = &inner[end + 2..];
     }
-    out.push_str(rest);
+    out.push_str(&literal(rest)?);
     Ok(out)
 }
 
@@ -880,6 +885,14 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     if k != Kind::Agent && (has_prompt || st.thread().is_some()) {
         return ferr(format!("{w}: {} step must not set prompt, prompt_file, or thread", k.name()));
     }
+    if matches!(k, Kind::Loop | Kind::ForEach) {
+        if st.is_finally() {
+            return ferr(format!("{w}: a {} step cannot be a finally step (the steps inside it would not run after an abort)", k.name()));
+        }
+        if st.timeout.is_some() {
+            return ferr(format!("{w}: a {} step has no timeout; set it on the steps that it runs", k.name()));
+        }
+    }
     if k == Kind::ForEach && (st.check.is_some() || st.retry.is_some()) {
         return ferr(format!("{w}: a {} step cannot have a check or retry (the engine would not run it)", k.name()));
     }
@@ -907,7 +920,8 @@ fn has_for_each(steps: &[Step]) -> bool {
 }
 
 /// A group is the set of steps that share `group = "<name>"`. `after` and `finally` may name a
-/// group: here that becomes a dependency on each of its members.
+/// group: here that becomes a dependency on each of its members. A plain `finally = true` step
+/// waits for every other step.
 fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for s in steps.iter() {
@@ -918,7 +932,11 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
     if let Some(s) = steps.iter().find(|s| groups.contains_key(&s.id)) {
         return ferr(format!("{where_}: {} is both a step id and a group name", repr(&s.id)));
     }
+    let others: Vec<String> = steps.iter().filter(|s| !s.is_finally()).map(|s| s.id.clone()).collect();
     for s in steps.iter_mut() {
+        if s.is_finally() && s.finally_group.is_none() && s.after.is_empty() {
+            s.after = others.clone();
+        }
         let mut named = std::mem::take(&mut s.after);
         if let Some(g) = &s.finally_group {
             if !groups.contains_key(g) {
@@ -934,21 +952,6 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
             }
         }
         expand_groups(&mut s.loop_steps, &format!("{where_}/{}", s.id))?;
-    }
-    Ok(())
-}
-
-/// One CLI cannot continue another CLI's conversation.
-fn check_threads<'a>(steps: &'a [Step], where_: &str, seen: &mut HashMap<(&'a str, &'a str), &'a Step>) -> R<()> {
-    for s in steps {
-        if let (Some(a), Some(t)) = (s.agent(), s.thread()) {
-            let first = *seen.entry((a, t)).or_insert(s);
-            if first.cli.provider != s.cli.provider {
-                return ferr(format!("{where_}: steps {} and {} share thread {} but set different providers; a conversation cannot move to another CLI",
-                                    first.id, s.id, repr(t)));
-            }
-        }
-        check_threads(&s.loop_steps, where_, seen)?;
     }
     Ok(())
 }
@@ -986,8 +989,10 @@ fn check_refs(steps: &[Step], where_: &str, outer: &Scope) -> R<()> {
         for t in copy.texts_mut() {
             render_refs(t, &mut |id, name| find(id, name).map(|_| String::new()))?;
         }
-        for t in s.agent.iter().chain(&s.thread).chain(&s.cli.model).chain(&s.cli.effort).chain(s.for_each.iter().map(|f| &f.flow)) {
-            render_refs(t, &mut |id, name| ferr(format!("{w}: {{{{steps.{id}.{name}}}}} cannot be used in agent, thread, model, effort or for_each.flow")))?;
+        let reviewer = s.check.iter().flat_map(|c| c.cli.model.iter().chain(&c.cli.effort));
+        let batch = s.for_each.iter().flat_map(|f| std::iter::once(&f.flow).chain(&f.items_key).chain(&f.verify));
+        for t in s.agent.iter().chain(&s.thread).chain(&s.cli.model).chain(&s.cli.effort).chain(reviewer).chain(batch) {
+            render_refs(t, &mut |id, name| ferr(format!("{w}: {{{{steps.{id}.{name}}}}} cannot be used in agent, thread, model, effort or for_each flow, items_key and verify")))?;
         }
         if let Some(c) = &s.when {
             let mut types = vec![];
@@ -1146,7 +1151,6 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
     expand_groups(&mut steps, &name)?;
     graph_checks(&steps, &name, agents)?;
     check_refs(&steps, &name, &Scope::new())?;
-    check_threads(&steps, &name, &mut HashMap::new())?;
     let description = sub(&raw.get("description").map(tstr).unwrap_or_default(), &values, &name)?;
     Ok(Flow { name, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
 }
@@ -1268,7 +1272,6 @@ agent = "worker"
         for (extra, msg) in [
             ("agent = \"worker\"\ncontext = \"huge\"", "context must be default or long, got 'huge'"),
             ("agent = \"worker\"\nprovider = \"nope\"", "provider must be one of claude, codex"),
-            ("agent = \"worker\"\nthread = \"t\"", "share thread 't' but set different providers"),
             ("model = \"x\"\n[steps.run]\ncommand = [\"x\"]", "run step must not set provider, model, effort or context"),
             ("agent = \"worker\"\n[steps.check]\ncommand = [\"x\"]\nmodel = \"x\"", "need check.agent"),
         ] {
@@ -1281,6 +1284,7 @@ agent = "worker"
             ("agent = \"worker\"", "check.agent and check.prompt"),
             ("command = [\"x\"]\nprompt = \"p\"", "check.agent and check.prompt"),
             ("command = []", "check.command must be a non-empty list"),
+            ("agent = \"worker\"\nprompt = \"p\"\nmodel = \"{{steps.x.y}}\"", "cannot be used in agent, thread, model"),
             ("agent = \"nobody\"\nprompt = \"p\"", "uses unknown agent 'nobody'"),
         ] {
             let m = err_of(&ck.replace("EXTRA", extra), &[]);

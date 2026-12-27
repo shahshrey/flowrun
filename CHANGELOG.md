@@ -22,6 +22,11 @@ New:
 
 Fixes:
 
+- Fixed: a crash during a check repeated the finished work on resume. The run now continues at the check.
+- Fixed: a plain `finally = true` step ran first. It now waits for all other steps.
+- Fixed: `resume` forgot the provider from `--provider`.
+- Fixed: when a CLI wrote its error only to stderr, the failed step had no reason.
+- `timeout` and `finally` on a loop or batch step had no (or only a partial) effect. They are errors now.
 - Fixed: `flowrun init` pinned a Claude model that is not available to every account, so the quick start could fail. No model is pinned now.
 - Fixed: in a loop, a failed check's output was also sent to later steps, so an independent reviewer was told to "fix" the previous verdict. Only the loop's first steps get it now.
 

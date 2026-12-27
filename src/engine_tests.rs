@@ -244,6 +244,62 @@ fn decision_model_chooses_the_branch() {
 }
 
 #[test]
+fn a_no_from_the_decision_model_never_passes() {
+    let t = T::new();
+    let p = t.script_file("dec", "print('{\"value\": false, \"probability\": 0.4}')\n");
+    std::fs::write(t.tmp.join("agents").join("agents.toml"), format!("{AGENTS_TOML}[decisions]\nprovider = \"command\"\ncommand = [\"{p}\"]\n")).unwrap();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.check]\nquestion = \"q\"\ntext = \"t\"\nmin_probability = 0.3\n"));
+    assert_eq!(t.run("f").2, "failed");
+}
+
+#[test]
+fn resume_after_a_crash_in_the_check_does_not_repeat_the_work() {
+    let t = T::new();
+    t.flow("f", &REVIEWED.replace("CMD", ""));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    let s = e.state().unwrap();
+    s.ensure_step(&rid, "a").unwrap();
+    s.update_step(&rid, "a", &[F::Status("running"), F::Phase("check")]).unwrap();
+    assert_eq!(e.execute(&rid).unwrap(), "passed");
+    assert_eq!(t.steps_called(), ["a.check"]);
+}
+
+#[test]
+fn inner_loop_that_is_not_needed_later_does_not_fail_the_run() {
+    let t = T::new();
+    let n = t.script_file("n", "import json, os\nfrom pathlib import Path\np = Path(os.environ['RUN_DIR']) / 'n'\nn = int(p.read_text()) + 1 if p.exists() else 1\np.write_text(str(n)); Path(os.environ['FLOW_OUTPUTS']).write_text(json.dumps({'n': n}))\n");
+    let two = t.script_file("two", "import os, sys\nfrom pathlib import Path\nsys.exit(0 if (Path(os.environ['RUN_DIR']) / 'n').read_text() == '2' else 1)\n");
+    let ok = t.script_file("ok", "print('ok')\n");
+    t.flow("f", &"flow = \"f\"\n[[steps]]\nid = \"o\"\n[steps.check]\ncommand = [\"TWO\"]\nmax_attempts = 3\n[[steps.loop]]\nid = \"c\"\n[steps.loop.run]\ncommand = [\"NN\"]\n[steps.loop.outputs]\nn = \"number\"\n\
+        [[steps.loop]]\nid = \"i\"\nafter = [\"c\"]\nwhen = \"{{steps.c.n}} == 1\"\n[steps.loop.check]\ncommand = [\"OK\"]\n[[steps.loop.loop]]\nid = \"x\"\nagent = \"worker\"\n"
+        .replace("TWO", &two).replace("NN", &n).replace("OK", &ok));
+    let (e, rid, s) = t.run("f");
+    assert_eq!((s.as_str(), t.steps_called().len()), ("passed", 1));
+    assert_eq!(t.statuses(&e, &rid), st(&[("o", "passed"), ("o/c", "passed"), ("o/i", "not_needed")]));
+}
+
+#[test]
+fn plain_finally_waits_for_every_other_step() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n[[steps]]\nid = \"a\"\n{AG}\n[[steps]]\nid = \"b\"\nafter = [\"a\"]\n{AG}\n"));
+    t.plan(json!({"a": {"outcome": "fail x"}}));
+    t.run("f");
+    assert_eq!(t.steps_called(), ["a", "z"]);
+}
+
+#[test]
+fn item_vars_do_not_expand_braces_in_outputs() {
+    let t = T::new();
+    let o = t.script_file("o", "import json, os\nfrom pathlib import Path\n(Path(os.environ['RUN_DIR']) / 'items.json').write_text(json.dumps([{'id': 'one'}]))\nPath(os.environ['FLOW_OUTPUTS']).write_text(json.dumps({'t': '{id} {zz}'}))\n");
+    t.flow("item", &format!("flow = \"item\"\n[vars.t]\nrequired = true\n[[steps]]\nid = \"s\"\n{AG}\n"));
+    t.flow("f", &"flow = \"f\"\n[[steps]]\nid = \"o\"\n[steps.outputs]\nt = \"text\"\n[steps.run]\ncommand = [\"OO\"]\n[[steps]]\nid = \"fe\"\nafter = [\"o\"]\n[steps.for_each]\nflow = \"item\"\nitems = \"{{run_dir}}/items.json\"\nitem_vars = { t = \"{id}={{steps.o.t}}\" }\n".replace("OO", &o));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    assert!(e.state().unwrap().children_of(&rid).unwrap()[0].vars.contains("one={id} {zz}"));
+}
+
+#[test]
 fn missing_outputs_fail_the_step() {
     let t = T::new();
     t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.outputs]\nx = \"text\"\n"));

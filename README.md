@@ -123,18 +123,18 @@ Key step fields:
 - Check: `[steps.check]` decides if the step really passed. The agent sees the check before it starts
   - `command = [...]`: a script that must exit 0. Exit 75 means "could not check"
   - `agent = "reviewer"` + `prompt = "<what to judge>"`: an independent reviewer in a fresh session
-  - `question = "Does the text name the Moon as the main cause?"` + `input = "explainer.md"` (a file in the run directory) or `text = "..."`: a decision model must answer yes, with at least `min_probability` (default 0.5). Use it for one small judgment about a text; it cannot use tools or explain itself
+  - `question = "Does the text name the Moon as the main cause?"` + `input = "explainer.md"` (a file in the run directory) or `text = "..."`: a decision model must answer yes, with a probability of at least `min_probability` (default 0.5). Use it for one small judgment about a text; it cannot use tools or explain itself
   - You can combine them. They run from cheap to expensive: script, question, reviewer. The first "no" stops the check
   - `max_attempts = 2`: a rejected attempt runs again with the check's output. A check that gives no verdict (exit 75, reviewer crash, no answer from the decision model) is tried 3 times and does not use up an attempt
-  - `timeout = "30s"`
+  - `timeout = "30s"` limits the script and the question. The reviewer has the `timeout_s` of its agent; only a check without script and question applies `timeout` to the reviewer
 - Decide: `[steps.decide]` with `question`, `input` or `text`, and optional `choices = ["bug", "idea"]` asks a decision model. Without `choices` the answer is `true` or `false`. Later steps use `{{steps.<id>.answer}}` and `{{steps.<id>.probability}}`
-- Outputs: `[steps.outputs]` declares values that an agent or run step must report, for example `kind = ["bug", "idea"]` (one of these), `summary = "text"`, or `"number"`, `"boolean"`, `"list"`. The step writes them as one JSON object to `$FLOW_OUTPUTS`; flowrun checks them. A later step uses `{{steps.<id>.kind}}` in its prompt, command, check, `items` or `item_vars`, and must wait for that step
+- Outputs: `[steps.outputs]` declares values that an agent or run step must report, for example `kind = ["bug", "idea"]` (one of these), `summary = "text"`, or `"number"`, `"boolean"`, `"list"`. The step writes them as one JSON object to `$FLOW_OUTPUTS`; flowrun checks them. A later step uses `{{steps.<id>.kind}}` in its prompt, command, check, `items` or `item_vars`, and must wait for that step. In a command, a value is always one argument, so quotes and `$` in it are harmless (unless the command itself is a shell, such as `bash -c`)
 - When: `when = "{{steps.triage.kind}} == bug"` (or `!=`) runs the step only if it is true. Otherwise its status is `not_needed`, which does not fail the run. A step is also not needed when nothing it waits for was needed
 - Retry: `[steps.retry]` with `max_attempts = 2`, `on_exhausted = "fail" | "continue"`, `backoff = "2s"` (optional exponential backoff)
 - Loop: `[[steps.loop]]` + `[steps.check]`. When the check fails, its output goes to the loop's first steps (those without `after`); later steps, such as a reviewer, start without it
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`
 - Group: `group = "notes"` on each member; `after = ["notes"]` waits for all of them. `on_fail = "stop_group"` on a member skips the rest of the group when it fails
-- Finally: `finally = true` (or `finally = "<group>"` to wait for that group) runs the step even after a failure or an abort
+- Finally: `finally = true` runs the step at the end, even after a failure or an abort. To run it earlier, use `finally = "<group>"` (after that group) or add `after`. Loops and batches cannot be `finally` steps
 
 ### Decision models
 
@@ -157,7 +157,7 @@ is the probability of yes.
 flowrun init [<dir>]
 flowrun show hello
 flowrun start hello --var name=Ada [--detach] [--run-id ID] [--provider claude|codex|copilot|command]
-flowrun resume <run id> [--detach] [--force]
+flowrun resume <run id> [--detach] [--force] [--provider ...]
 flowrun status [<run id>] [--json] [--timings]
 flowrun logs <run id> [<step>] [--follow]
 flowrun abort <run id>
@@ -172,6 +172,7 @@ Environment variables:
   `provider` in `flowrun.toml` >
   `agents.toml` (`[agents.<name>]` / `[default]`) > `claude`. When switching providers, `model` and
   `effort` come from `[providers.<provider>]` so another provider's model name does not leak.
+  `context` stays. A resumed run keeps the provider that `--provider` or `FLOW_PROVIDER` gave it.
 - `FLOW_DB_SYNC=normal`: opt-in faster state commits (WAL; survives process crashes).
 - `FLOW_PYTHON`: Python interpreter handed to steps as `$PY` and `{{py}}` (defaults to first
   `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).
