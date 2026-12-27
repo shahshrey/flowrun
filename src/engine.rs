@@ -686,6 +686,9 @@ impl Engine {
         if let Some(r) = st.run(rid)? {
             Self::refuse_creating(&r)?; // re-read under the lock: nothing changed yet
         }
+        if let Some(p) = self.forced_provider() {
+            st.set_forced_provider(rid, p)?;
+        }
         let f = self.snapshot_flow(rid)?;
         let n = st.reset_running(rid)?;
         if n > 0 {
@@ -1007,7 +1010,7 @@ impl Engine {
     fn run_step(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, outer_feedback: &str) -> R<()> {
         let path = format!("{prefix}{}", s.id);
         match s.kind() {
-            Kind::Loop => return self.run_loop(rid, run_dir, s, prefix),
+            Kind::Loop => return self.run_loop(rid, run_dir, s, prefix, outer_feedback),
             Kind::ForEach => return self.run_for_each(rid, run_dir, s, prefix),
             _ => {}
         }
@@ -1141,6 +1144,8 @@ impl Engine {
             if let Some((prov, id)) = st.session(rid, &spec.name, &grp)? {
                 if prov == spec.provider {
                     sid = Some(id);
+                } else {
+                    self.say(&format!("{rid} {path}: thread {} was on {prov}; it starts a new conversation on {}", repr(&grp), spec.provider));
                 }
             }
         }
@@ -1212,6 +1217,11 @@ impl Engine {
         }
         if res.timed_out {
             return Ok(fail("transient", format!("agent timed out after {timeout:.0}s")));
+        }
+        if res.rc == 0 && s.check.is_some() {
+            // it ended normally and only forgot to record the result: let the check decide
+            st.event(rid, Some(path), "no_outcome", "the agent recorded no result; the check decides")?;
+            return Ok(pass());
         }
         Ok(fail("transient", format!("agent exited {} without recording an outcome: {}", res.rc, tail(&res.summary, 300))))
     }
@@ -1426,7 +1436,7 @@ impl Engine {
     }
 
     // ------------------------------------------------------------------ loops
-    fn run_loop(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str) -> R<()> {
+    fn run_loop(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, outer_feedback: &str) -> R<()> {
         let st = self.st();
         let path = format!("{prefix}{}", s.id);
         let c = s.check.as_ref().unwrap();
@@ -1434,7 +1444,7 @@ impl Engine {
         let mut passes_done = row.attempts;
         let mut checks_done = row.check_attempts;
         let mut phase = row.phase.clone();
-        let mut feedback = row.feedback.clone();
+        let mut feedback = if row.feedback.is_empty() { outer_feedback.to_string() } else { row.feedback.clone() };
         let max_pass = c.max_attempts.max(1);
         let probe = self.abort_probe(rid, s);
         let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);

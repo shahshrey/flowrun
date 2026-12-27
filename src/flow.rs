@@ -300,8 +300,8 @@ pub fn render_parts(text: &str, literal: &mut dyn FnMut(&str) -> R<String>, valu
     while let Some(i) = rest.find("{{") {
         let inner = &rest[i + 2..];
         if !inner.trim_start().starts_with("steps.") {
-            out.push_str(&literal(&rest[..i + 2])?);
-            rest = inner;
+            out.push_str(&literal(&rest[..i + 1])?);
+            rest = &rest[i + 1..];
             continue;
         }
         let Some(end) = inner.find("}}") else {
@@ -921,7 +921,7 @@ fn has_for_each(steps: &[Step]) -> bool {
 
 /// A group is the set of steps that share `group = "<name>"`. `after` and `finally` may name a
 /// group: here that becomes a dependency on each of its members. A plain `finally = true` step
-/// waits for every other step.
+/// (no group, no `after`) waits for every step that does not itself wait for it.
 fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for s in steps.iter() {
@@ -932,11 +932,8 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
     if let Some(s) = steps.iter().find(|s| groups.contains_key(&s.id)) {
         return ferr(format!("{where_}: {} is both a step id and a group name", repr(&s.id)));
     }
-    let others: Vec<String> = steps.iter().filter(|s| !s.is_finally()).map(|s| s.id.clone()).collect();
+    let plain: Vec<String> = steps.iter().filter(|s| s.is_finally() && s.finally_group.is_none() && s.after.is_empty()).map(|s| s.id.clone()).collect();
     for s in steps.iter_mut() {
-        if s.is_finally() && s.finally_group.is_none() && s.after.is_empty() {
-            s.after = others.clone();
-        }
         let mut named = std::mem::take(&mut s.after);
         if let Some(g) = &s.finally_group {
             if !groups.contains_key(g) {
@@ -952,6 +949,14 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
             }
         }
         expand_groups(&mut s.loop_steps, &format!("{where_}/{}", s.id))?;
+    }
+    for id in &plain {
+        let mut behind: HashSet<String> = plain.iter().cloned().collect();
+        while let Some(s) = steps.iter().find(|s| !behind.contains(&s.id) && s.after.iter().any(|a| a == id || (behind.contains(a) && !plain.contains(a)))) {
+            behind.insert(s.id.clone());
+        }
+        let before = steps.iter().map(|s| s.id.clone()).filter(|x| !behind.contains(x)).collect();
+        steps.iter_mut().find(|s| s.id == *id).unwrap().after = before;
     }
     Ok(())
 }

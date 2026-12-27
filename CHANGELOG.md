@@ -24,6 +24,8 @@ Fixes:
 
 - Fixed: a crash during a check repeated the finished work on resume. The run now continues at the check.
 - Fixed: a plain `finally = true` step ran first. It now waits for all other steps.
+- Fixed: on Windows, Codex and Copilot use PowerShell, but the built-in instructions only had bash commands. Small models then failed to record their result.
+- When an agent ends normally but forgets to record a result, the step's check decides. Without a check the attempt still fails.
 - Fixed: `resume` forgot the provider from `--provider`.
 - Fixed: when a CLI wrote its error only to stderr, the failed step had no reason.
 - `timeout` and `finally` on a loop or batch step had no (or only a partial) effect. They are errors now.

@@ -317,11 +317,17 @@ pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), Stri
     }
     let of = |v: &J| a.get("probabilities")?.as_array()?.iter().find(|p| p.get("value") == Some(v))?.get("probability")?.as_f64();
     let listed = || if choices.is_empty() { of(&J::Bool(true)).or_else(|| Some(1.0 - of(&J::Bool(false))?)) } else { of(&value) };
-    match a.get("probability").and_then(|p| p.as_f64()).or_else(listed) {
+    match listed().or_else(|| a.get("probability")?.as_f64()) {
         Some(p) if (0.0..=1.0).contains(&p) => Ok((value, p)),
         _ => Err("the answer has no probability from 0 to 1".into()),
     }
 }
+
+/// Codex and Copilot run commands in PowerShell on Windows, where the bash forms above fail.
+const POWERSHELL: &str = "- If your shell is PowerShell, not bash: every $NAME here and in the step is $env:NAME, for example
+  \"$env:RUN_DIR/out.txt\". Record the result with: & $env:FLOWRUN done pass
+  Check that the command worked: it prints `done recorded`.
+";
 
 /// Python str.strip() (whitespace).
 pub fn pystrip(s: &str) -> &str {
@@ -334,9 +340,16 @@ pub fn build_prompt(spec: &AgentSpec, title: &str, prompt: &str, feedback: &str,
     let mut parts: Vec<String> = vec![];
     if !continuing {
         parts.push(pystrip(&spec.role).to_string());
-        parts.push(protocol.unwrap_or(PROTOCOL).to_string());
+        parts.push(match protocol {
+            Some(p) => p.to_string(),
+            None if cfg!(windows) => format!("{PROTOCOL}{POWERSHELL}"),
+            None => PROTOCOL.to_string(),
+        });
     } else {
         parts.push("Next step of the same flow, same rules as before (record the result with \"$FLOWRUN\" done pass|retry|fail ... as your last action).".into());
+        if protocol.is_none() && cfg!(windows) {
+            parts.push(POWERSHELL.trim_end().to_string());
+        }
     }
     parts.push(format!("## Step: {title}{}", if attempt > 1 { format!(" (attempt {attempt})") } else { String::new() }));
     parts.push(pystrip(prompt).to_string());
@@ -1035,7 +1048,7 @@ mod tests {
         let ab = ["a".to_string(), "b".to_string()];
         assert_eq!(parse_decision("noise\n{\"answer\":{\"value\":\"b\",\"probabilities\":[{\"probability\":0.9,\"value\":\"b\"}]}}\n", &ab), Ok((J::from("b"), 0.9)));
         assert_eq!(parse_decision("{\"value\": false, \"probability\": 0.1}", &[]), Ok((J::from(false), 0.1)));
-        let no = "{\"type\":\"x\",\"answer\":{\"value\":false,\"probabilities\":[{\"value\":true,\"probability\":0.02},{\"value\":false,\"probability\":0.98}]}}\n{\"type\":\"usage\"}\n";
+        let no = "{\"type\":\"x\",\"answer\":{\"value\":false,\"probability\":0.98,\"probabilities\":[{\"value\":true,\"probability\":0.02},{\"value\":false,\"probability\":0.98}]}}\n{\"type\":\"usage\"}\n";
         assert_eq!(parse_decision(no, &[]), Ok((J::from(false), 0.02)), "the probability is always that of yes");
         for bad in ["", "yes", "{\"value\": \"c\", \"probability\": 1}", "{\"value\": \"a\"}", "{\"value\": \"a\", \"probability\": 7}"] {
             assert!(parse_decision(bad, &ab).is_err(), "{bad}");

@@ -286,6 +286,20 @@ fn plain_finally_waits_for_every_other_step() {
     t.plan(json!({"a": {"outcome": "fail x"}}));
     t.run("f");
     assert_eq!(t.steps_called(), ["a", "z"]);
+    // a group's own finally step comes before it, and a step may still wait for it
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"after-z\"\nafter = [\"z\"]\n{AG}\n[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n[[steps]]\nid = \"g-end\"\n{AG}\nfinally = \"g\"\n[[steps]]\nid = \"a\"\n{AG}\ngroup = \"g\"\n"));
+    assert_eq!(t.run("f").2, "passed");
+    assert_eq!(t.steps_called(), ["a", "g-end", "z", "after-z"]);
+}
+
+#[test]
+fn a_forgotten_outcome_is_left_to_the_check() {
+    let t = T::new();
+    t.flow("f", &REVIEWED.replace("CMD", ""));
+    t.plan(json!({"a": {"outcome": "none"}, "a.check": {}}));
+    assert_eq!(t.run("f").2, "passed");
+    assert_eq!(t.steps_called(), ["a", "a.check"]);
 }
 
 #[test]

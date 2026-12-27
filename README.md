@@ -134,7 +134,7 @@ Key step fields:
 - Loop: `[[steps.loop]]` + `[steps.check]`. When the check fails, its output goes to the loop's first steps (those without `after`); later steps, such as a reviewer, start without it
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`
 - Group: `group = "notes"` on each member; `after = ["notes"]` waits for all of them. `on_fail = "stop_group"` on a member skips the rest of the group when it fails
-- Finally: `finally = true` runs the step at the end, even after a failure or an abort. To run it earlier, use `finally = "<group>"` (after that group) or add `after`. Loops and batches cannot be `finally` steps
+- Finally: `finally = true` runs the step at the end, even after a failure or an abort. To run it earlier, use `finally = "<group>"` (after that group) or add `after`; a plain `finally` step also waits for those. Loops and batches cannot be `finally` steps
 
 ### Decision models
 
@@ -172,13 +172,13 @@ Environment variables:
   `provider` in `flowrun.toml` >
   `agents.toml` (`[agents.<name>]` / `[default]`) > `claude`. When switching providers, `model` and
   `effort` come from `[providers.<provider>]` so another provider's model name does not leak.
-  `context` stays. A resumed run keeps the provider that `--provider` or `FLOW_PROVIDER` gave it.
+  `context` stays. A resumed run keeps the provider that it was started with; only a new `--provider` changes it.
 - `FLOW_DB_SYNC=normal`: opt-in faster state commits (WAL; survives process crashes).
 - `FLOW_PYTHON`: Python interpreter handed to steps as `$PY` and `{{py}}` (defaults to first
   `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).
 
 Every step receives `FLOW_HOME`, `RUN_DIR` (forward slashes), `FLOW_RUN_DIR` (native path),
-`RUN_JSON` (`$RUN_DIR/run.json`), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, and `FLOW_STEP`. Checks also
+`RUN_JSON` (`$RUN_DIR/run.json`), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, and `FLOW_STEP`. Check scripts also
 receive `FLOW_ITERATION` (attempt number).
 
 ### Per-home config: `flowrun.toml`
