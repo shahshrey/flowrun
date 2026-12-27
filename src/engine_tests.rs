@@ -125,6 +125,64 @@ fn check_retries_with_feedback_then_passes_and_attempts_are_atomic() {
     assert_eq!(passed, 1);
 }
 
+const REVIEWED: &str = "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nthread = \"t\"\nprompt = \"WRITE-IT\"\n[steps.check]\nCMDagent = \"checker\"\nprompt = \"IS-IT-RIGHT\"\nmax_attempts = 2\n";
+
+#[test]
+fn agent_check_rejects_with_feedback_then_approves() {
+    let t = T::new();
+    t.flow("f", &REVIEWED.replace("CMD", ""));
+    t.plan(json!({"a": [{}, {"require_feedback": "name the Moon"}], "a.check": [{"outcome": "fail name the Moon"}, {}]}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    assert_eq!(t.steps_called(), ["a", "a.check", "a", "a.check"]);
+    let c = t.calls();
+    assert_eq!(c[0]["session"], c[2]["session"], "the author keeps its thread");
+    assert_ne!(c[1]["session"], c[3]["session"], "each review is a fresh session");
+    assert_eq!((&c[3]["feedback"], &c[3]["resume"]), (&json!(""), &json!(false)));
+    let row = e.state().unwrap().step(&rid, "a").unwrap();
+    assert_eq!((row.attempts, row.check_attempts), (2, 2));
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "passed")]), "a review is not a step of its own");
+}
+
+#[test]
+fn script_check_runs_before_the_reviewer() {
+    let t = T::new();
+    let chk = t.script_file("chk", "import os, sys\nfrom pathlib import Path\nok = (Path(os.environ['RUN_DIR']) / 'ok').exists()\nprint('tests ' + ('ok' if ok else 'red')); sys.exit(0 if ok else 1)\n");
+    t.flow("f", &REVIEWED.replace("CMD", &format!("command = [\"{chk}\"]\n")));
+    t.plan(json!({"a": [{}, {"write": {"ok": "1"}}], "a.check": {}}));
+    assert_eq!(t.run("f").2, "passed");
+    assert_eq!(t.steps_called(), ["a", "a", "a.check"], "no review is spent on red tests");
+}
+
+#[test]
+fn check_without_a_verdict_does_not_use_an_attempt() {
+    let t = T::new();
+    // the reviewer crashes once, then approves: the author is not asked again
+    t.flow("f", &REVIEWED.replace("CMD", ""));
+    t.plan(json!({"a": {}, "a.check": [{"outcome": "none", "exit": 1}, {}]}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "passed");
+    assert_eq!(t.steps_called(), ["a", "a.check", "a.check"]);
+    assert_eq!(e.state().unwrap().step(&rid, "a").unwrap().attempts, 1);
+    // a script that always exits 75 never judged the work: fail with that reason
+    let t = T::new();
+    let chk = t.script_file("chk", "import sys; print('service down'); sys.exit(75)\n");
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.check]\ncommand = [\"{chk}\"]\nmax_attempts = 5\n"));
+    let (e, rid, s) = t.run("f");
+    assert_eq!((s.as_str(), t.steps_called().len()), ("failed", 1));
+    let row = e.state().unwrap().step(&rid, "a").unwrap();
+    assert!(row.reason.contains("no verdict") && row.reason.contains("service down"), "{}", row.reason);
+}
+
+#[test]
+fn agent_check_gates_a_loop() {
+    let t = T::new();
+    t.flow("f", "flow = \"f\"\n[[steps]]\nid = \"l\"\n[steps.check]\nagent = \"checker\"\nprompt = \"OK?\"\nmax_attempts = 2\n[[steps.loop]]\nid = \"w\"\nagent = \"worker\"\n");
+    t.plan(json!({"w": [{}, {"require_feedback": "too long"}], "l.check": [{"outcome": "fail too long"}, {}]}));
+    assert_eq!(t.run("f").2, "passed");
+    assert_eq!(t.steps_called(), ["l/w", "l.check", "l/w", "l.check"]);
+}
+
 #[test]
 fn hard_fail_does_not_retry_transient_does_and_soft_fail_counts() {
     let t = T::new();

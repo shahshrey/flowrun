@@ -199,7 +199,7 @@ pub const PROTOCOL: &str = "## How this step works (flowrun)
   really passed; if it fails you get this step again with its output. Fix only what it names.
 - Never publish, send or deploy anything unless the step itself says to. Never print secrets,
   cookies or tokens.
-- Edit only the files the step names.
+- You decide which files the step needs. Do not make unrelated changes.
 - Never run wide filesystem searches (find /, find ~, a whole drive); use the paths the step gives.
 ";
 

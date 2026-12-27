@@ -855,6 +855,38 @@ class Loops(Base):
         self.assertEqual(len(self.calls("loop/write")), 1)
 
 
+# ===================================================================== agent checks
+class AgentChecks(Base):
+    def test_author_sees_the_criteria_and_reviewer_sees_the_task(self):
+        chk = self.pyscript("ok", "print('ok')")
+        self.flow("rv", f"""
+            flow = "rv"
+            [[steps]]
+            id = "a"
+            agent = "worker"
+            prompt = "TASK-TEXT"
+            [steps.check]
+            command = ["{chk}"]
+            agent = "checker"
+            prompt = "CRITERIA-TEXT"
+            max_attempts = 2
+        """)
+        self.plan({"a.check": [{"outcome": "fail hard SECRET-VERDICT"}, {}]})
+        p = self.start("rv", "r")
+        a1, a2 = self.calls("a")
+        r1, r2 = self.calls("a.check")
+        self.assertIn("## How this step is accepted", a1["prompt"])
+        self.assertIn(Path(chk).name, a1["prompt"])
+        self.assertIn("CRITERIA-TEXT", a1["prompt"])
+        self.assertIn("SECRET-VERDICT", a2["prompt"])
+        for r in (r1, r2):
+            self.assertIn("ROLE-MARKER-checker", r["prompt"])
+            self.assertIn("TASK-TEXT", r["prompt"])
+            self.assertIn("CRITERIA-TEXT", r["prompt"])
+            self.assertNotIn("SECRET-VERDICT", r["prompt"], "a review never sees an earlier verdict")
+        self.assertIn("check=ok.py + agent:checker (x2)", self.cli("show", "rv").stdout, p.out)
+
+
 # ===================================================================== groups
 class Groups(Base):
     def group_flow(self):

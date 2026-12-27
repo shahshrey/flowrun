@@ -9,6 +9,15 @@ Breaking changes to flow files. Runs started with 0.1.0 cannot be resumed.
 - `retry.on_fail` is now `retry.on_exhausted`.
 - The `kind = "group"` step is gone. A group is the set of steps with the same `group` name, and `after` can name it.
 
+New:
+
+- Agent checks: `[steps.check]` with `agent` and `prompt` lets an independent reviewer accept or reject a step.
+- Agents see how their step is checked before they start, and may choose which files to change.
+- A check that cannot judge (exit 75, reviewer crash) no longer uses up an attempt.
+- `done fail` and `done retry` keep up to 4000 characters of the reason.
+
+Fixes:
+
 - Fixed: in a loop, a failed check's output was also sent to later steps, so an independent reviewer was told to "fix" the previous verdict. Only the loop's first steps get it now.
 
 ## 0.1.0

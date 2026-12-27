@@ -31,7 +31,7 @@ def main(argv: list[str]) -> int:
         data = {
             "outcome": "fail",
             "failure_class": "transient" if argv[0] == "retry" else "hard",
-            "reason": " ".join(argv[1:]).strip()[:500] or "unspecified",
+            "reason": " ".join(argv[1:]).strip()[:4000] or "unspecified",
         }
     p = Path(target)
     p.parent.mkdir(parents=True, exist_ok=True)

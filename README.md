@@ -101,25 +101,15 @@ description = "What the explainer is about"
 required = true
 
 [[steps]]
-id = "write-and-review"
-title = "Write and review the explainer"
-
-[steps.check]
-command = ["checks/verdict_ok.py", "{{run_dir}}/verdict.json"]
-max_attempts = 3
-timeout = "30s"
-
-[[steps.loop]]
 id = "write"
 agent = "writer"
-thread = "explainer"
-prompt = "Write or revise $RUN_DIR/explainer.md on {{topic}}."
+thread = "explainer"   # each attempt continues the writer's conversation
+prompt = "Write a 150-250 word explainer on {{topic}} to $RUN_DIR/explainer.md."
 
-[[steps.loop]]
-id = "review"
-after = ["write"]
-agent = "reviewer"
-prompt = "Review $RUN_DIR/explainer.md and write $RUN_DIR/verdict.json."
+[steps.check]
+agent = "reviewer"     # a fresh session judges every attempt
+prompt = "Is $RUN_DIR/explainer.md accurate and clear without prior knowledge?"
+max_attempts = 3
 ```
 
 Key step fields:
@@ -127,7 +117,12 @@ Key step fields:
 - `id`, `title`, `after = ["step-id"]`, `timeout = "10m"`
 - Agent step: `agent = "writer"`, `thread = "name"` (optional shared serialized conversation), `prompt = "..."` or `prompt_file = "prompts/write.md"`
 - Command step: `[steps.run]` with `command = [...]`, `timeout = "1m"`, `retry_codes = [75]`
-- Check: `[steps.check]` with `command = [...]`, `max_attempts = 2`, `timeout = "30s"`
+- Check: `[steps.check]` decides if the step really passed. The agent sees the check before it starts
+  - `command = [...]`: a script that must exit 0. Exit 75 means "could not check"
+  - `agent = "reviewer"` + `prompt = "<what to judge>"`: an independent reviewer in a fresh session
+  - With both, the script runs first, so no review is spent on failing tests
+  - `max_attempts = 2`: a rejected attempt runs again with the check's output. A check that gives no verdict (exit 75, reviewer crash) is tried 3 times and does not use up an attempt
+  - `timeout = "30s"`
 - Retry: `[steps.retry]` with `max_attempts = 2`, `on_exhausted = "fail" | "continue"`, `backoff = "2s"` (optional exponential backoff)
 - Loop: `[[steps.loop]]` + `[steps.check]`. When the check fails, its output goes to the loop's first steps (those without `after`); later steps, such as a reviewer, start without it
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`

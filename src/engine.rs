@@ -119,6 +119,53 @@ fn pass() -> Outcome {
     ("pass".into(), String::new(), String::new())
 }
 
+/// What a [steps.check] said about one attempt.
+enum Verdict {
+    Pass,
+    /// Rejected: the text is the feedback for the next attempt.
+    Fail(String),
+    /// The check itself could not judge (exit 75, reviewer crashed or timed out).
+    None(String),
+}
+
+/// How often a check that gives no verdict is run before the step fails.
+const CHECK_TRIES: u32 = 3;
+/// Exit code of a script (EX_TEMPFAIL) that could not do its job right now.
+const TEMPFAIL: i64 = 75;
+
+/// Sleep, but stop early when the run is aborted.
+fn pause(secs: f64, aborted: &dyn Fn() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+    while std::time::Instant::now() < until && !aborted() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Tell the agent up front how its work is judged, so it can verify before it finishes.
+fn acceptance(c: &fl::Check, resolved: &[String]) -> String {
+    let mut out = String::from("\n\n## How this step is accepted\n");
+    if !resolved.is_empty() {
+        out.push_str(&format!("- This command must exit 0 (run it yourself before you finish): {}\n", list_repr(resolved)));
+    }
+    if c.agent.is_some() {
+        out.push_str(&format!("- An independent reviewer judges the result: {}\n", c.prompt));
+    }
+    out
+}
+
+/// The reviewer's task: the original request, the criteria and how to record a verdict.
+fn review_prompt(s: &Step, c: &fl::Check) -> String {
+    let mut out = String::from("You are the independent reviewer of a step that another agent did. Judge the result itself; do not change it.\n");
+    if !pystrip(&s.prompt).is_empty() {
+        out.push_str(&format!("\n### What the other agent was asked to do\n{}\n", pystrip(&s.prompt)));
+    }
+    out.push_str(&format!("\n### What to judge\n{}\n\n### Your verdict (this replaces the general meaning of `done`)\n\
+        - \"$FLOWRUN\" done pass                  approve\n\
+        - \"$FLOWRUN\" done fail \"<issues>\"       reject; name every issue and what to change, the author gets this text\n\
+        - \"$FLOWRUN\" done retry \"<reason>\"      you could not judge it (a tool or the network failed)\n", c.prompt));
+    out
+}
+
 pub struct Engine {
     pub cfg: Config,
     state: OnceLock<State>,
@@ -843,11 +890,17 @@ impl Engine {
                     }
                     Err(e) => return Err(e),
                 };
-                if let Some((ok, check_out)) = r {
-                    checks_done += 1;
+                if let Some(verdict) = r {
+                    let ok = matches!(verdict, Verdict::Pass);
                     if !ok && aborted() {
                         return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason("run aborted".into())]);
                     }
+                    let check_out = match verdict {
+                        Verdict::Pass => String::new(),
+                        Verdict::Fail(out) => out,
+                        Verdict::None(why) => return self.no_verdict(rid, &path, n, checks_done, &why),
+                    };
+                    checks_done += 1;
                     if ok {
                         return self.finish(rid, &path, "passed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Outcome("pass"),
                                                                    F::Feedback(String::new()), F::FailureClass(String::new()), F::Reason(String::new())]);
@@ -878,14 +931,7 @@ impl Engine {
             self.say(&format!("{rid} {path}: attempt {n} failed ({fclass}): {}; retrying", head(&reason, 200)));
             let base_backoff = s.retry.as_ref().map(|r| r.backoff).unwrap_or(0.0);
             if base_backoff > 0.0 {
-                let wait = (base_backoff * 2.0_f64.powi((n - 1).min(10) as i32)).min(60.0);
-                let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(wait);
-                while std::time::Instant::now() < until {
-                    if aborted() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
+                pause((base_backoff * 2.0_f64.powi((n - 1).min(10) as i32)).min(60.0), &aborted);
             }
         }
         // resumed with every attempt already used
@@ -925,9 +971,16 @@ impl Engine {
                 }
             }
         }
+        let task = match &s.check {
+            Some(c) => {
+                let cmd = if c.command.is_empty() { vec![] } else { self.resolve_cmd(&c.command) };
+                format!("{}{}", pystrip(&s.prompt), acceptance(c, &cmd))
+            }
+            None => s.prompt.clone(),
+        };
         let mut res: Option<ag::AgentResult> = None;
         for fresh_retry in [false, true] {
-            let prompt = ag::build_prompt(spec, &s.title, &s.prompt, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
+            let prompt = ag::build_prompt(spec, &s.title, &task, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
             let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(&outcome_file))]);
             let workdir = run_dir.join("work");
             let _ = std::fs::create_dir(&workdir);
@@ -1036,19 +1089,82 @@ impl Engine {
         Ok(fail("hard", reason))
     }
 
-    fn check(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<(bool, String)> {
+    /// Judge one attempt: the script first, then (only if it passed) the reviewer. A part that gives
+    /// no verdict is tried again, without using up one of the step's attempts.
+    fn check(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<Verdict> {
         let c = s.check.as_ref().unwrap();
+        let aborted = || abort.is_some_and(|f| f());
+        let retried = |part: &dyn Fn() -> R<Verdict>| -> R<Verdict> {
+            let mut v = part()?;
+            for t in 1..CHECK_TRIES {
+                let Verdict::None(why) = &v else { break };
+                if aborted() {
+                    break;
+                }
+                self.say(&format!("{rid} {path}: check gave no verdict ({}); trying again", head(why, 200)));
+                pause(t as f64, &aborted);
+                v = part()?;
+            }
+            Ok(v)
+        };
+        if !c.command.is_empty() {
+            let v = retried(&|| self.check_command(rid, run_dir, c, path, n, abort))?;
+            if !matches!(v, Verdict::Pass) {
+                return Ok(v);
+            }
+        }
+        match &c.agent {
+            Some(a) => retried(&|| self.check_agent(rid, run_dir, s, c, a, path, n, abort)),
+            None => Ok(Verdict::Pass),
+        }
+    }
+
+    /// A reviewer is an agent step of its own: fresh session, own log, path `<step>.check`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_agent(&self, rid: &str, run_dir: &Path, s: &Step, c: &fl::Check, agent: &str, path: &str, n: i64,
+                   abort: Option<&dyn Fn() -> bool>) -> R<Verdict> {
+        let mut review = s.clone();
+        review.title = format!("Review: {}", s.title);
+        review.prompt = review_prompt(s, c);
+        review.agent = Some(agent.to_string());
+        review.thread = None;
+        review.check = None;
+        review.timeout = c.timeout;
+        let (res, class, reason) = self.agent_attempt(rid, run_dir, &review, &format!("{path}.check"), n, "", abort)?;
+        let v = match (res.as_str(), class.as_str()) {
+            ("pass", _) => Verdict::Pass,
+            (_, "hard") => Verdict::Fail(format!("The reviewer rejected the result: {reason}")),
+            _ => Verdict::None(format!("reviewer {agent}: {reason}")),
+        };
+        let word = match v { Verdict::Pass => "approved", Verdict::Fail(_) => "rejected", Verdict::None(_) => "no verdict" };
+        self.st().event_j(rid, Some(path), "review", &json!({"agent": agent, "verdict": word, "out": tail(&reason, 1500)}))?;
+        Ok(v)
+    }
+
+    /// The step's work may be fine, but nothing could judge it: fail it with that reason.
+    fn no_verdict(&self, rid: &str, path: &str, n: i64, checks_done: i64, why: &str) -> R<()> {
+        self.finish(rid, path, "failed", &[F::Attempts(n), F::CheckAttempts(checks_done), F::Phase(""), F::Outcome("fail"), F::FailureClass("transient".into()),
+                                           F::Reason(head(&format!("the check gave no verdict after {CHECK_TRIES} tries: {why}"), 1000).to_string())])
+    }
+
+    fn check_command(&self, rid: &str, run_dir: &Path, c: &fl::Check, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<Verdict> {
+        let timeout = c.timeout.unwrap_or(120.0);
         let cmd = self.resolve_cmd(&c.command);
         let safe = pyfmt::safe_name(path);
         let env = self.env(run_dir, rid, path, &[("FLOW_ITERATION", n.to_string())]);
-        let r = ag::run_process(&cmd, None, &env, run_dir, c.timeout * self.cfg.check_timeout_scale,
+        let r = ag::run_process(&cmd, None, &env, run_dir, timeout * self.cfg.check_timeout_scale,
                                 &unique(&run_dir.join("logs").join(format!("{safe}.check.{n}.log"))), abort)?;
         let text = pystrip(&format!("{}\n{}", pystrip(&r.stdout), pystrip(&r.stderr))).to_string();
         self.st().event_j(rid, Some(path), "check", &json!({"rc": r.rc, "timed_out": r.timed_out, "out": tail(&text, 1500)}))?;
         if r.timed_out {
-            return Ok((false, format!("check timed out after {:.0}s", c.timeout)));
+            return Ok(Verdict::Fail(format!("check timed out after {timeout:.0}s")));
         }
-        Ok((r.rc == 0, if text.is_empty() { format!("check exited {}", r.rc) } else { text }))
+        let text = if text.is_empty() { format!("check exited {}", r.rc) } else { text };
+        Ok(match r.rc {
+            0 => Verdict::Pass,
+            TEMPFAIL => Verdict::None(text),
+            _ => Verdict::Fail(text),
+        })
     }
 
     // ------------------------------------------------------------------ loops
@@ -1106,7 +1222,7 @@ impl Engine {
                 }
                 st.update_step(rid, &path, &[F::Phase("check")])?;
             }
-            let (ok, out) = match self.check(rid, run_dir, s, &path, n, abort) {
+            let verdict = match self.check(rid, run_dir, s, &path, n, abort) {
                 Ok(x) => x,
                 Err(Error::Containment(m)) => {
                     let (_, _, out) = self.containment_failed(rid, &path, &m)?;
@@ -1125,10 +1241,16 @@ impl Engine {
                 }
                 Err(e) => return Err(e),
             };
-            checks_done += 1;
+            let ok = matches!(verdict, Verdict::Pass);
             if !ok && aborted() {
                 return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason("run aborted".into())]);
             }
+            let out = match verdict {
+                Verdict::Pass => String::new(),
+                Verdict::Fail(out) => out,
+                Verdict::None(why) => return self.no_verdict(rid, &path, n, checks_done, &why),
+            };
+            checks_done += 1;
             passes_done = n;
             phase = String::new();
             if ok {

@@ -300,7 +300,9 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
             bits.push(format!("for_each={} on_item_fail={}", fe.flow, fe.on_item_fail));
         }
         if let Some(c) = &s.check {
-            bits.push(format!("check={} (x{})", short_cmd(&c.command), c.max_attempts));
+            let script = (!c.command.is_empty()).then(|| short_cmd(&c.command));
+            let by: Vec<String> = script.into_iter().chain(c.agent.iter().map(|a| format!("agent:{a}"))).collect();
+            bits.push(format!("check={} (x{})", by.join(" + "), c.max_attempts));
         }
         if let Some(r) = &s.retry {
             bits.push(format!("retry=x{} ({})", r.max_attempts, r.on_exhausted));
@@ -505,7 +507,7 @@ fn cmd_done(argv: &[String]) -> i32 {
         "retry" | "fail" => {
             data.insert("outcome".into(), "fail".into());
             data.insert("failure_class".into(), if argv[0] == "retry" { "transient" } else { "hard" }.into());
-            let r = head(agents::pystrip(&argv[1..].join(" ")), 500).to_string();
+            let r = head(agents::pystrip(&argv[1..].join(" ")), 4000).to_string();
             data.insert("reason".into(), if r.is_empty() { "unspecified".to_string() } else { r }.into());
         }
         _ => unreachable!(),

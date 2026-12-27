@@ -16,7 +16,7 @@ const STEP_KEYS: &[&str] = &[
     "group", "on_fail", "finally",
     "check", "retry", "run", "for_each", "loop", "timeout",
 ];
-const CHECK_KEYS: &[&str] = &["command", "max_attempts", "timeout"];
+const CHECK_KEYS: &[&str] = &["command", "agent", "prompt", "max_attempts", "timeout"];
 const RETRY_KEYS: &[&str] = &["max_attempts", "on_exhausted", "backoff"];
 const FOR_EACH_KEYS: &[&str] = &[
     "flow", "items", "items_key", "item_vars", "max_items",
@@ -109,9 +109,13 @@ pub fn parse_duration(v: Option<&T>, default: f64) -> R<f64> {
 
 #[derive(Debug, Clone)]
 pub struct Check {
+    /// Script that must exit 0; empty when only an agent checks. Runs before the agent.
     pub command: Vec<String>,
+    /// Independent reviewer: a fresh session of this agent judges the step against `prompt`.
+    pub agent: Option<String>,
+    pub prompt: String,
     pub max_attempts: i64,
-    pub timeout: f64,
+    pub timeout: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -505,14 +509,26 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     if let Some(cv) = d.get("check") {
         let c = as_table(&format!("{w} check"), cv)?;
         keys(&format!("{w} check"), c, CHECK_KEYS)?;
-        let cmd = match c.get("command") {
+        let cw = format!("{w} check");
+        let command: Vec<String> = match c.get("command") {
+            None => vec![],
             Some(T::Array(a)) if !a.is_empty() && a.iter().all(|x| x.is_str()) => a.iter().map(tstr).collect(),
             _ => return ferr(format!("{w}: check.command must be a non-empty list of strings")),
         };
+        let agent = opt_str(c, "agent", &cw)?.filter(|a| !a.is_empty());
+        let prompt = opt_str(c, "prompt", &cw)?.unwrap_or_default().trim().to_string();
+        if command.is_empty() && agent.is_none() {
+            return ferr(format!("{w}: check needs command = [...] or agent = \"<name>\""));
+        }
+        if agent.is_some() == prompt.is_empty() {
+            return ferr(format!("{w}: check.agent and check.prompt (what the reviewer judges) go together"));
+        }
         st.check = Some(Check {
-            command: cmd,
+            command,
+            agent,
+            prompt,
             max_attempts: c.get("max_attempts").map(py_int).transpose()?.unwrap_or(1),
-            timeout: parse_duration(c.get("timeout"), 120.0)?,
+            timeout: c.get("timeout").map(|t| parse_duration(Some(t), 0.0)).transpose()?,
         });
     }
     if let Some(rv) = d.get("retry") {
@@ -691,8 +707,9 @@ fn graph_checks(steps: &[Step], where_: &str, agents: Option<&HashSet<String>>) 
                 return ferr(format!("{where_}: step {} depends on unknown step {}", s.id, repr(n)));
             }
         }
-        if let (Some(ag), Some(a)) = (agents, s.agent()) {
-            if !ag.contains(a) {
+        let checker = s.check.as_ref().and_then(|c| c.agent.as_deref());
+        for a in s.agent().into_iter().chain(checker) {
+            if agents.is_some_and(|ag| !ag.contains(a)) {
                 return ferr(format!("{where_}: step {} uses unknown agent {}", s.id, repr(a)));
             }
         }
@@ -790,6 +807,10 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
                     } else {
                         s.prompt = format!("{ctx}\n\n{}", s.prompt);
                     }
+                }
+                // an agent step's reviewer sees the context as part of the step's own prompt
+                if let Some(c) = s.check.as_mut().filter(|c| c.agent.is_some() && s.agent.is_none()) {
+                    c.prompt = format!("{ctx}\n\n{}", c.prompt);
                 }
                 if !s.loop_steps.is_empty() {
                     prepend_context(&mut s.loop_steps, ctx);
@@ -897,6 +918,19 @@ agent = "worker"
 
     #[test]
     fn structural_rejections() {
+        let ck = "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[steps.check]\nEXTRA\n";
+        for (extra, msg) in [
+            ("max_attempts = 2", "check needs command = [...] or agent"),
+            ("agent = \"worker\"", "check.agent and check.prompt"),
+            ("command = [\"x\"]\nprompt = \"p\"", "check.agent and check.prompt"),
+            ("command = []", "check.command must be a non-empty list"),
+            ("agent = \"nobody\"\nprompt = \"p\"", "uses unknown agent 'nobody'"),
+        ] {
+            let m = err_of(&ck.replace("EXTRA", extra), &[]);
+            assert!(m.contains(msg), "{m} !~ {msg}");
+        }
+        let both = try_load(&ck.replace("EXTRA", "command = [\"x\"]\nagent = \"worker\"\nprompt = \" Good? \""), &[]).unwrap();
+        assert_eq!(both.steps[0].check.as_ref().unwrap().prompt, "Good?");
         let fe_loop = "flow = \"f\"\n[[steps]]\nid = \"loop\"\n[steps.check]\ncommand = [\"c.py\"]\n[[steps.loop]]\nid = \"d\"\n[steps.loop.for_each]\nflow = \"x\"\nitems = \"x.json\"\n";
         assert!(err_of(fe_loop, &[]).contains("for_each inside a check loop"));
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nitems = \"x\"\n", &[]).contains("for_each needs flow"));
