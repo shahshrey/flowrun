@@ -325,7 +325,9 @@ pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), Stri
 
 const BASH: &str = "- Shell: bash (git-bash on Windows). Quote paths: \"$RUN_DIR/...\". Run Python as \"$PY\" -X utf8 -I <script>.\n";
 const POWERSHELL: &str = "- Shell: PowerShell. Where the step says $NAME, write $env:NAME ($NAME alone is empty), for example \"$env:RUN_DIR/out.txt\".
-  A program in a variable needs & in front. Run Python as & $env:PY -X utf8 -I <script>.\n";
+  A program in a variable needs & in front. Run Python as & $env:PY -X utf8 -I <script>.
+  A curly apostrophe (’) ends a '...' string like a normal one: put text with any apostrophe in \"...\".
+  Exit code 1 without output means a syntax error: nothing ran, so fix the command and run it again.\n";
 
 /// Sent once, in the same conversation, to an agent that ended without recording a result.
 const REMINDER: &str = "You ended without recording a result, so the step does not count yet. If work is missing, finish it now.
