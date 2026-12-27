@@ -12,6 +12,7 @@ use crate::pyfmt::{self, dumps_indent1, head, list_repr, posix, pstr, repr, tail
 use crate::sha256;
 use crate::state::{is_done, is_ok, State, Stop, F};
 use serde_json::{json, Map, Value as J};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -613,7 +614,7 @@ impl Engine {
     }
 
     /// Forced resume of a run that was aborted or reached a limit: clear that, and re-open what it
-    /// skipped. After a limit, the run may use its limits once more on top of what it used.
+    /// skipped. If a limit is used up, the run may use its limits once more on top of what it used.
     pub fn reopen_aborted(&self, rid: &str) -> R<i64> {
         let r = self.state()?.run(rid)?.ok_or_else(|| Error::Other(format!("'no run {rid}'")))?;
         let _l = FileLock::acquire(&Path::new(&r.run_dir).join(".runner.lock"))?;
@@ -623,18 +624,20 @@ impl Engine {
 
     fn reopen_aborted_tx(&self, rid: &str) -> R<i64> {
         let st = self.st();
-        let f = self.snapshot_flow(rid)?;
+        let _ = self.snapshot_flow(rid)?;
         st.clear_abort(rid)?;
-        let own_limit = |r: &str| -> R<bool> { Ok(st.usage(r)?.is_some_and(|u| !u.limit_hit.is_empty())) };
-        let limited = own_limit(rid)?;
-        if limited {
-            st.set_limits(rid, &f.limits)?;
-        }
+        let mut renewed = false;
         let mut n = 0i64;
         let mut todo = vec![rid.to_string()];
         while let Some(r) = todo.pop() {
-            if own_limit(&r)? {
+            let u = st.usage(&r)?.unwrap_or_default();
+            let hit = !u.limit_hit.is_empty();
+            if hit && r != rid {
                 continue; // an item that failed on its own limit stays failed
+            }
+            if hit || u.used_up() {
+                st.set_limits(&r, &self.snapshot_flow(&r)?.limits)?;
+                renewed |= r == rid;
             }
             let kids = st.tx(|| {
                 let mut rows: Vec<(String, String)> = st
@@ -668,10 +671,10 @@ impl Engine {
                             }
                         }
                     }
-                    for row in st.q("select path, status from steps where run = ?", &[r.as_str().into()])? {
-                        let (p, status) = (row[0].s(), row[1].s());
-                        let parent = p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
-                        if finallys.contains(&p) && !seen.contains(&p) && is_done(&status) && (parent.is_empty() || seen.contains(&parent)) {
+                    let done: HashSet<String> = st.steps(&r)?.into_iter().filter(|x| is_done(&x.status)).map(|x| x.path).collect();
+                    for (p, waits_for) in finallys {
+                        // it ran after the stop; run it again only if work before it goes on
+                        if !seen.contains(&p) && done.contains(&p) && waits_for.iter().any(|x| seen.contains(x)) {
                             st.update_step(&r, &p, &[F::Status("pending"), F::Reason(String::new()), F::Finished(None), F::Started(None),
                                                     F::Attempts(0), F::CheckAttempts(0), F::Outcome(""), F::FailureClass(String::new()),
                                                     F::Feedback(String::new()), F::Phase("")])?;
@@ -686,17 +689,28 @@ impl Engine {
             })?;
             todo.extend(kids);
         }
-        st.event_j(rid, None, if limited { "limits_renewed" } else { "abort_cleared" }, &json!({"reopened_steps": n}))?;
+        st.event_j(rid, None, if renewed { "limits_renewed" } else { "abort_cleared" }, &json!({"reopened_steps": n}))?;
         Ok(n)
     }
 
-    fn finally_paths(&self, rid: &str) -> R<HashSet<String>> {
-        let mut out = HashSet::new();
+    /// Every finally step with the steps that come before it.
+    fn finally_paths(&self, rid: &str) -> R<Vec<(String, Vec<String>)>> {
+        let mut out = vec![];
         let f = self.snapshot_flow(rid)?;
-        fn walk(steps: &[Step], prefix: &str, out: &mut HashSet<String>) {
+        fn walk(steps: &[Step], prefix: &str, out: &mut Vec<(String, Vec<String>)>) {
             for s in steps {
                 if s.is_finally() {
-                    out.insert(format!("{prefix}{}", s.id));
+                    let mut before = s.after.clone();
+                    let mut i = 0;
+                    while i < before.len() {
+                        for a in steps.iter().filter(|x| x.id == before[i]).flat_map(|x| x.after.clone()).collect::<Vec<_>>() {
+                            if !before.contains(&a) {
+                                before.push(a);
+                            }
+                        }
+                        i += 1;
+                    }
+                    out.push((format!("{prefix}{}", s.id), before.iter().map(|a| format!("{prefix}{a}")).collect()));
                 }
                 walk(&s.loop_steps, &format!("{prefix}{}/", s.id), out);
             }
@@ -758,6 +772,8 @@ impl Engine {
                     reason = if status == "failed" { format!("{limit}; {reason}") } else { limit };
                     status = "failed".into();
                 }
+                // an item whose own work failed, and nothing in it was stopped
+                Some(Stop::Limit { .. }) if status == "failed" && !st.steps(rid)?.iter().any(|x| x.status == "skipped" && x.reason == LIMITED) => {}
                 Some(stop) => {
                     status = "aborted".into();
                     if let Stop::Limit { run, reason: limit } = stop {
@@ -1035,10 +1051,16 @@ impl Engine {
     }
 
     /// True when the step must stop: abort, or a limit of the run or a run above it. Finally steps
-    /// run on, but they ask too, because that saves the used time.
-    fn abort_probe<'a>(&'a self, rid: &'a str, s: &Step) -> impl Fn() -> bool + 'a {
+    /// run on, but they ask too, because that saves the used time. `told` becomes true with the first
+    /// yes. While it is false, everything the step started has ended by itself, so its result counts,
+    /// even if just that result reached the limit.
+    fn abort_probe<'a>(&'a self, rid: &'a str, s: &Step, told: &'a Cell<bool>) -> impl Fn() -> bool + 'a {
         let finally = s.is_finally();
-        move || self.st().stopping(rid).is_ok_and(|x| x.is_some()) && !finally
+        move || {
+            let stop = self.st().stopping(rid).is_ok_and(|x| x.is_some()) && !finally;
+            told.set(told.get() || stop);
+            stop
+        }
     }
 
     /// The reason of the steps that a stopping run skips.
@@ -1100,7 +1122,8 @@ impl Engine {
         let max_att = Self::attempts(s);
         let soft = s.retry.as_ref().is_some_and(|r| r.on_exhausted == "continue");
         let (mut last_reason, mut last_class) = (row.reason.clone(), row.failure_class.clone());
-        let probe = self.abort_probe(rid, s);
+        let told = Cell::new(false);
+        let probe = self.abort_probe(rid, s, &told);
         let abort: Option<&dyn Fn() -> bool> = Some(&probe);
         let aborted = || abort.is_some_and(|f| f());
         let mut resume_check = s.check.is_some() && row.phase == "check"; // stopped while the finished work was judged
@@ -1122,7 +1145,7 @@ impl Engine {
                 Err(Error::Containment(m)) => self.containment_failed(rid, &path, &m)?,
                 Err(e) => return Err(e),
             };
-            if res != "pass" && aborted() {
+            if res != "pass" && told.get() {
                 return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
             }
             if res == "pass" && !work_done && !s.outputs.is_empty() {
@@ -1146,7 +1169,7 @@ impl Engine {
                 };
                 if let Some(verdict) = r {
                     let ok = matches!(verdict, Verdict::Pass);
-                    if !ok && aborted() {
+                    if !ok && told.get() {
                         return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason(self.stop_word(rid)?.into())]);
                     }
                     let check_out = match verdict {
@@ -1308,18 +1331,17 @@ impl Engine {
         let workdir = run_dir.join("work");
         let _ = std::fs::create_dir(&workdir);
         let log = unique(&run_dir.join("logs").join(format!("{}.{n}.log", pyfmt::safe_name(path))));
-        let r = {
-            let stopped = || abort.is_some_and(|f| f());
-            let _gslot = self.global_sem.as_ref().map(|g| g.acquire(&stopped));
-            let _slot = self.sems[&spec.name].acquire(&stopped);
-            if stopped() {
-                st.event(rid, Some(path), "not_started", &format!("{} while waiting for an agent slot", self.stop_word(rid)?))?;
-                return Ok(None);
-            }
-            let model = if spec.model.is_empty() { String::new() } else { format!(" {}", spec.model) };
-            self.say(&format!("{rid} {path}: agent {} ({}{model}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
-            ag::run_agent(spec, prompt, sid, &env, &workdir, &log, abort, Some(timeout))?
-        };
+        // held until the cost is recorded: the next agent must see it
+        let stopped = || abort.is_some_and(|f| f());
+        let _gslot = self.global_sem.as_ref().map(|g| g.acquire(&stopped));
+        let _slot = self.sems[&spec.name].acquire(&stopped);
+        if stopped() {
+            st.event(rid, Some(path), "not_started", &format!("{} while waiting for an agent slot", self.stop_word(rid)?))?;
+            return Ok(None);
+        }
+        let model = if spec.model.is_empty() { String::new() } else { format!(" {}", spec.model) };
+        self.say(&format!("{rid} {path}: agent {} ({}{model}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
+        let r = ag::run_agent(spec, prompt, sid, &env, &workdir, &log, abort, Some(timeout))?;
         st.agent_exit(rid, path,
                    &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "effort": spec.effort, "context": spec.context, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}), sid)?;
         Ok(Some(r))
@@ -1545,7 +1567,8 @@ impl Engine {
         let mut phase = row.phase.clone();
         let mut feedback = if row.feedback.is_empty() { outer_feedback.to_string() } else { row.feedback.clone() };
         let max_pass = c.max_attempts.max(1);
-        let probe = self.abort_probe(rid, s);
+        let told = Cell::new(false);
+        let probe = self.abort_probe(rid, s, &told);
         let abort: Option<&dyn Fn() -> bool> = Some(&probe);
         let aborted = || abort.is_some_and(|f| f());
         let sub = format!("{path}/");
@@ -1609,7 +1632,7 @@ impl Engine {
                 Err(e) => return Err(e),
             };
             let ok = matches!(verdict, Verdict::Pass);
-            if !ok && aborted() {
+            if !ok && told.get() {
                 return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason(self.stop_word(rid)?.into())]);
             }
             let out = match verdict {
@@ -1892,11 +1915,14 @@ impl Engine {
             drifted.sort_by_key(|x| x.0);
             return self.finish(rid, &path, "failed", &hard(format!("for_each: files referenced by items changed after validation: {}; remaining items were not started", drift_text(&drifted))));
         }
-        let all_passed = failed.is_empty() && not_started == 0;
-        if !all_passed && st.stopping(rid)?.is_some() {
+        let mut cut_off = false;
+        for c in &child_ids {
+            cut_off |= status_of(c)? == "aborted";
+        }
+        if cut_off && st.stopping(rid)?.is_some() {
             return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
         }
-        if all_passed {
+        if failed.is_empty() && not_started == 0 {
             return self.finish(rid, &path, "passed", &[]);
         }
         let mut msg = format!("{}/{} item(s) failed: {}", failed.len(), child_ids.len(), list_repr(&failed));

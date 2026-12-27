@@ -243,6 +243,21 @@ pub struct Usage {
     pub limit_hit: String,
 }
 
+impl Usage {
+    fn time_up(&self) -> bool {
+        self.time_limit > 0.0 && self.active >= self.time_limit
+    }
+
+    /// Costs are sums of fractions: ten times 0.1 is a little less than 1.
+    fn cost_up(&self) -> bool {
+        self.cost_limit > 0.0 && self.cost >= self.cost_limit - 1e-9
+    }
+
+    pub fn used_up(&self) -> bool {
+        self.time_up() || self.cost_up()
+    }
+}
+
 /// Why a run must not go on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stop {
@@ -298,16 +313,28 @@ impl State {
                 )));
             }
             c.exec(SCHEMA)?;
-            for (table, col, kind) in [
+            const ADDED: &[(&str, &str, &str)] = &[
                 ("runs", "provider", "text default ''"), ("steps", "outputs", "text default ''"),
                 ("runs", "time_limit", "real default 0"), ("runs", "cost_limit", "real default 0"),
                 ("runs", "active", "real default 0"), ("runs", "cost", "real default 0"),
                 ("runs", "uncosted", "integer default 0"), ("runs", "no_cost", "text default ''"), ("runs", "limit_hit", "text default ''"),
-            ] {
-                // a database made by 0.1.0
-                if !c.query(&format!("pragma table_info({table})"), &[])?.iter().any(|r| r[1].s() == col) {
-                    c.exec(&format!("alter table {table} add column {col} {kind}"))?;
+            ];
+            let missing = || -> R<Vec<String>> {
+                let mut out = vec![];
+                for (table, col, kind) in ADDED {
+                    if !c.query(&format!("pragma table_info({table})"), &[])?.iter().any(|r| r[1].s() == *col) {
+                        out.push(format!("alter table {table} add column {col} {kind}"));
+                    }
                 }
+                Ok(out)
+            };
+            if !missing()?.is_empty() {
+                // a database made by 0.1.0; another process may upgrade it at the same time
+                c.exec("begin immediate")?;
+                for sql in missing()? {
+                    c.exec(&sql)?;
+                }
+                c.exec("commit")?;
             }
             c.exec("pragma user_version = 1")?;
             Ok(())
@@ -322,7 +349,14 @@ impl State {
         let slot = unsafe { &mut *self.conn.get() };
         if slot.is_none() {
             let c = Conn::open(&self.db)?;
-            let _ = c.query("pragma journal_mode=wal", &[])?;
+            // SQLite does not wait here when another process opens a new database at the same moment
+            let end = Instant::now() + Duration::from_secs(30);
+            while let Err(e) = c.query("pragma journal_mode=wal", &[]) {
+                if !e.msg.contains("locked") || Instant::now() > end {
+                    return Err(e.into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             c.exec("pragma busy_timeout=30000")?;
             // Opt-in: WAL + synchronous=NORMAL keeps every commit across a process crash (resume is
             // unaffected) but may lose the last commits on power loss; default FULL.
@@ -485,7 +519,10 @@ impl State {
     /// top-level run, so it behaves exactly like `flowrun abort`. A limit that is reached is recorded
     /// here too, and so is the used time: every running process asks this a few times per second.
     pub fn stopping(&self, rid: &str) -> R<Option<Stop>> {
-        let chain = self.chain(rid)?;
+        let mut chain = self.chain(rid)?;
+        for (run, u) in &mut chain {
+            u.active = self.save_time(run, u.active, u.time_limit > 0.0)?; // also after a stop, for finally steps
+        }
         if let Some((run, u)) = chain.iter().find(|(_, u)| !u.limit_hit.is_empty()) {
             return Ok(Some(Stop::Limit { run: run.clone(), reason: u.limit_hit.clone() }));
         }
@@ -497,15 +534,15 @@ impl State {
             return Ok(Some(Stop::Abort));
         }
         for (run, u) in &chain {
-            let active = self.save_time(run, u.active, u.time_limit > 0.0)?;
-            let reason = if u.time_limit > 0.0 && active >= u.time_limit {
-                format!("limits.time reached: used {} of {}", duration(active), duration(u.time_limit))
-            } else if u.cost_limit > 0.0 && u.cost >= u.cost_limit {
+            let reason = if u.time_up() {
+                format!("limits.time reached: used {} of {}", duration(u.active), duration(u.time_limit))
+            } else if u.cost_up() {
                 format!("limits.cost_usd reached: used {} of {}", usd(u.cost), usd(u.cost_limit))
             } else {
                 continue;
             };
             self.tx(|| {
+                self.set_active(run, u.active)?;
                 let n = self.w("update runs set limit_hit = ?, updated = ? where id = ? and limit_hit = '' and abort = 0",
                                &[reason.as_str().into(), now().into(), run.as_str().into()])?;
                 if n == 1 { self.event(run, None, "limit_reached", &reason) } else { Ok(()) }
@@ -795,6 +832,43 @@ mod tests {
         let err = State::open(&db).err().expect("must refuse").to_string();
         assert!(err.contains("incompatible flowrun version"), "{err}");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn ten_times_ten_cents_is_one_dollar() {
+        let d = std::env::temp_dir().join(format!("flowrun-st-{}", crate::pyfmt::rand_u64()));
+        let st = State::open(&d.join("flowrun.db")).unwrap();
+        st.w("insert into runs (id, flow, vars, run_dir, status, created, updated, cost_limit) values ('r', 'f', '{}', 'd', 'running', 1, 2, 1.0)", &[]).unwrap();
+        for i in 0..10 {
+            assert!(st.stopping("r").unwrap().is_none(), "after {i} calls");
+            st.agent_exit("r", "a", &serde_json::json!({"cost_usd": 0.1}), None).unwrap();
+        }
+        assert!(matches!(st.stopping("r").unwrap(), Some(Stop::Limit { .. })));
+        st.close();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn many_processes_may_open_a_new_or_an_old_database_at_once() {
+        for i in 0..20 {
+            let d = std::env::temp_dir().join(format!("flowrun-st-{}", crate::pyfmt::rand_u64()));
+            std::fs::create_dir_all(&d).unwrap();
+            let db = d.join("flowrun.db");
+            let old = Conn::open(&db).unwrap();
+            let sql = "create table runs (id text primary key, flow text not null, vars text not null, parent text, parent_step text, item_index integer, run_dir text not null, status text not null, created real not null, updated real not null, reason text default '', abort integer default 0)";
+            old.exec(if i % 2 == 0 { sql } else { "" }).unwrap();
+            drop(old);
+            let go = std::sync::Barrier::new(8);
+            std::thread::scope(|sc| {
+                for _ in 0..8 {
+                    sc.spawn(|| {
+                        go.wait();
+                        State::open(&db).unwrap().close();
+                    });
+                }
+            });
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

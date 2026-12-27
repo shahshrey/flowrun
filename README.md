@@ -167,14 +167,15 @@ limit and the used amount. A run that has nothing left to do can still pass.
   Copilot, your own commands and decision models do not, so this limit does not see them. `show`, `start`
   and `status` warn about it, and `status` counts the agent calls without a known cost. Set `time` for such flows.
 - A cost is known only when a call ends, so running calls can pass the limit. A Claude call that is stopped,
-  times out or is cut off by a crash reports nothing and is not counted. For a limit on each Claude
-  call, set `max_budget_usd` in `agents.toml`.
+  times out or is cut off by a crash reports nothing. It is not counted, unless a later call continues its
+  conversation. For a limit on each Claude call, set `max_budget_usd` in `agents.toml`.
 - When a call continues a conversation, Claude reports the total of the conversation, and flowrun counts
   only the increase. Claude Code before 2.1.277 reports each call alone; there, later calls of a `thread`
   can be counted too low.
 - `flowrun resume` refuses a run that ended on its limit (exit code 3). `flowrun resume <run id> --force`
   goes on with the skipped steps and lets the run use its limits once more, on top of what it used.
-  Items that failed on their own limit stay failed.
+  Items that failed on their own limit stay failed. Finished work is not repeated; a `finally` step runs again
+  only when work before it goes on.
 
 `flowrun status` shows the used time and cost next to the limits.
 

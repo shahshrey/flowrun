@@ -2,7 +2,7 @@
 
 Reads the prompt on stdin. Behaviour per step comes from the JSON file in $FAKE_SCRIPT:
   {"<step path>": [<action for call 1>, <action for call 2>, ...], "*": <default action>}
-An action is a dict:
+"<step path>@2" is only for that step in item 2 of a for_each. An action is a dict:
   write:    {"<path relative to $RUN_DIR or absolute>": "<content>"}   ({RUN_DIR} is expanded)
   append:   same, appended
   outcome:  "pass" | "fail transient <r>" | "fail hard <r>" | "none"   (default "pass")
@@ -88,7 +88,8 @@ def main() -> int:
         _append(log, step, session, resume, n, run, prompt)
     finally:
         _unlock(lock)
-    actions = script.get(step) or script.get(step.split("/")[-1]) or [script.get("*", {})]
+    item = run.rpartition(".")[2]
+    actions = script.get(f"{step}@{item}") or script.get(step) or script.get(step.split("/")[-1]) or [script.get("*", {})]
     if isinstance(actions, dict):
         actions = [actions]
     act = actions[min(n, len(actions)) - 1]
