@@ -14,7 +14,7 @@ const TOP_KEYS: &[&str] = &["flow", "description", "context_file", "vars", "step
 const STEP_KEYS: &[&str] = &[
     "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
     "group", "on_fail", "finally",
-    "check", "retry", "run", "for_each", "loop", "timeout",
+    "check", "retry", "run", "for_each", "loop", "timeout", "when", "outputs",
 ];
 const CHECK_KEYS: &[&str] = &["command", "agent", "prompt", "max_attempts", "timeout"];
 const RETRY_KEYS: &[&str] = &["max_attempts", "on_exhausted", "backoff"];
@@ -165,6 +165,78 @@ impl Kind {
     }
 }
 
+/// What a step promises to report under one name in `[steps.outputs]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutType {
+    Text,
+    Number,
+    Boolean,
+    List,
+    Choice(Vec<String>),
+}
+
+impl OutType {
+    pub fn describe(&self) -> String {
+        match self {
+            OutType::Text => "text".into(),
+            OutType::Number => "a number".into(),
+            OutType::Boolean => "true or false".into(),
+            OutType::List => "a list".into(),
+            OutType::Choice(c) => format!("one of {}", list_repr(c)),
+        }
+    }
+    pub fn accepts(&self, v: &serde_json::Value) -> bool {
+        match self {
+            OutType::Text => v.is_string(),
+            OutType::Number => v.is_number(),
+            OutType::Boolean => v.is_boolean(),
+            OutType::List => v.is_array(),
+            OutType::Choice(c) => v.as_str().is_some_and(|s| c.iter().any(|x| x == s)),
+        }
+    }
+}
+
+/// `when = "<left> == <right>"` (or `!=`): the step runs only if this holds.
+#[derive(Debug, Clone)]
+pub struct When {
+    pub left: String,
+    pub equal: bool,
+    pub right: String,
+}
+
+impl When {
+    pub fn text(&self) -> String {
+        format!("{} {} {}", self.left, if self.equal { "==" } else { "!=" }, self.right)
+    }
+}
+
+/// Replace every `{{steps.<id>.<output>}}`. Values are inserted as they are, never expanded again.
+pub fn render_refs(text: &str, value: &mut dyn FnMut(&str, &str) -> R<String>) -> R<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("{{") {
+        let inner = &rest[i + 2..];
+        if !inner.trim_start().starts_with("steps.") {
+            out.push_str(&rest[..i + 2]);
+            rest = inner;
+            continue;
+        }
+        let Some(end) = inner.find("}}") else {
+            return ferr(format!("unfinished placeholder {}", repr(crate::pyfmt::head(&rest[i..], 60))));
+        };
+        let name = inner[..end].trim();
+        let parts: Vec<&str> = name.split('.').collect();
+        let [_, id, output] = parts[..] else {
+            return ferr(format!("bad placeholder {{{{{name}}}}}: write {{{{steps.<step id>.<output>}}}}"));
+        };
+        out.push_str(&rest[..i]);
+        out.push_str(&value(id, output)?);
+        rest = &inner[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct Step {
     pub id: String,
@@ -183,9 +255,27 @@ pub struct Step {
     pub run: Option<RunCmd>,
     pub loop_steps: Vec<Step>,
     pub timeout: Option<f64>,
+    pub when: Option<When>,
+    pub outputs: Vec<(String, OutType)>,
 }
 
 impl Step {
+    /// Every field that may use `{{steps.<id>.<output>}}` (loop steps render their own).
+    pub fn texts_mut(&mut self) -> Vec<&mut String> {
+        let mut v = vec![&mut self.title, &mut self.prompt];
+        if let Some(c) = &mut self.check {
+            v.push(&mut c.prompt);
+            v.extend(c.command.iter_mut());
+        }
+        if let Some(r) = &mut self.run {
+            v.extend(r.command.iter_mut());
+        }
+        if let Some(fe) = &mut self.for_each {
+            v.push(&mut fe.items);
+            v.extend(fe.item_vars.iter_mut().map(|(_, x)| x));
+        }
+        v
+    }
     pub fn agent(&self) -> Option<&str> {
         self.agent.as_deref().filter(|s| !s.is_empty())
     }
@@ -502,7 +592,35 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         run: None,
         loop_steps: vec![],
         timeout: None,
+        when: None,
+        outputs: vec![],
     };
+    if let Some(raw_when) = opt_str(raw, "when", &w)? {
+        // split before vars are filled in, so a value can never change the comparison
+        let (l, r, equal) = match (raw_when.split_once(" == "), raw_when.split_once(" != ")) {
+            (Some((l, r)), None) => (l, r, true),
+            (None, Some((l, r))) => (l, r, false),
+            _ => return ferr(format!("{w}: when must be \"<value> == <value>\" or \"<value> != <value>\", got {}", repr(&raw_when))),
+        };
+        let side = |s: &str| sub(s.trim(), values, &w);
+        st.when = Some(When { left: side(l)?, equal, right: side(r)? });
+    }
+    if let Some(ov) = d.get("outputs") {
+        for (k, t) in as_table(&format!("{w} outputs"), ov)? {
+            if !k.starts_with(is_ident_start) || !k.chars().all(is_word) {
+                return ferr(format!("{w}: output name {} must use only letters, digits and _", repr(k)));
+            }
+            let ty = match t {
+                T::String(s) if s == "text" => OutType::Text,
+                T::String(s) if s == "number" => OutType::Number,
+                T::String(s) if s == "boolean" => OutType::Boolean,
+                T::String(s) if s == "list" => OutType::List,
+                T::Array(a) if !a.is_empty() && a.iter().all(|x| x.is_str()) => OutType::Choice(a.iter().map(tstr).collect()),
+                other => return ferr(format!("{w}: output {k} must be \"text\", \"number\", \"boolean\", \"list\" or a list of choices, got {}", trepr(other))),
+            };
+            st.outputs.push((k.clone(), ty));
+        }
+    }
     if d.contains_key("timeout") {
         st.timeout = Some(parse_duration(d.get("timeout"), 0.0)?);
     }
@@ -652,6 +770,9 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     if k == Kind::Loop && st.check.is_none() {
         return ferr(format!("{w}: a step with [[steps.loop]] needs a [steps.check] (the loop gate)"));
     }
+    if !st.outputs.is_empty() && !matches!(k, Kind::Agent | Kind::Run) {
+        return ferr(format!("{w}: outputs only work on agent and run steps"));
+    }
     if st.check.is_some() && st.retry.is_some() {
         return ferr(format!("{w}: check cannot combine with retry"));
     }
@@ -690,6 +811,71 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
             }
         }
         expand_groups(&mut s.loop_steps, &format!("{where_}/{}", s.id))?;
+    }
+    Ok(())
+}
+
+type Scope = HashMap<String, Vec<(String, OutType)>>;
+
+/// Each `{{steps.<id>.<output>}}` must name a declared output of a step that is sure to be settled:
+/// one this step waits for (directly or not), or one its enclosing loop waits for.
+fn check_refs(steps: &[Step], where_: &str, outer: &Scope) -> R<()> {
+    let by_id: HashMap<&str, &Step> = steps.iter().map(|s| (s.id.as_str(), s)).collect();
+    for s in steps {
+        let mut before: HashSet<&str> = HashSet::new();
+        let mut todo: Vec<&str> = s.after.iter().map(|x| x.as_str()).collect();
+        while let Some(id) = todo.pop() {
+            if before.insert(id) {
+                todo.extend(by_id[id].after.iter().map(|x| x.as_str()));
+            }
+        }
+        let mut scope: Scope = outer.iter().filter(|(k, _)| !by_id.contains_key(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        for id in before {
+            scope.insert(id.to_string(), by_id[id].outputs.clone());
+        }
+        let w = format!("{where_}: step {}", s.id);
+        let find = |id: &str, name: &str| -> R<OutType> {
+            let Some(outs) = scope.get(id) else {
+                return ferr(format!("{w} uses {{{{steps.{id}.{name}}}}} but does not wait for {} (add it to after)", repr(id)));
+            };
+            match outs.iter().find(|(k, _)| k == name) {
+                Some((_, t)) => Ok(t.clone()),
+                None => ferr(format!("{w} uses {{{{steps.{id}.{name}}}}} but step {id} declares outputs {}",
+                                     list_repr(&outs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()))),
+            }
+        };
+        let mut copy = s.clone();
+        for t in copy.texts_mut() {
+            render_refs(t, &mut |id, name| find(id, name).map(|_| String::new()))?;
+        }
+        for t in s.agent.iter().chain(&s.thread).chain(s.for_each.iter().map(|f| &f.flow)) {
+            render_refs(t, &mut |id, name| ferr(format!("{w}: {{{{steps.{id}.{name}}}}} cannot be used in agent, thread or for_each.flow")))?;
+        }
+        if let Some(c) = &s.when {
+            let mut types = vec![];
+            for side in [&c.left, &c.right] {
+                let mut ty = None;
+                let shown = render_refs(side, &mut |id, name| {
+                    ty = Some(find(id, name)?);
+                    Ok(String::new())
+                })?;
+                types.push((ty.filter(|_| shown.is_empty()), side));
+            }
+            // a misspelled choice would silently never match
+            for (a, b) in [(&types[0], &types[1]), (&types[1], &types[0])] {
+                if let (Some(t), None) = (&a.0, &b.0) {
+                    let ok = match t {
+                        OutType::Choice(c) => c.contains(b.1),
+                        OutType::Boolean => b.1 == "true" || b.1 == "false",
+                        _ => true,
+                    };
+                    if !ok && !b.1.contains("{{") {
+                        return ferr(format!("{w}: when compares {} with {}, but it is {}", a.1, repr(b.1), t.describe()));
+                    }
+                }
+            }
+        }
+        check_refs(&s.loop_steps, &format!("{where_}/{}", s.id), &scope)?;
     }
     Ok(())
 }
@@ -821,6 +1007,7 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
     }
     expand_groups(&mut steps, &name)?;
     graph_checks(&steps, &name, agents)?;
+    check_refs(&steps, &name, &Scope::new())?;
     let description = sub(&raw.get("description").map(tstr).unwrap_or_default(), &values, &name)?;
     Ok(Flow { name, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
 }
@@ -918,6 +1105,22 @@ agent = "worker"
 
     #[test]
     fn structural_rejections() {
+        let rf = "flow = \"f\"\n[vars]\nmode = \"a == b\"\n[[steps]]\nid = \"t\"\nagent = \"worker\"\n[steps.outputs]\nkind = [\"bug\", \"idea\"]\nn = \"number\"\n[[steps]]\nid = \"u\"\nagent = \"worker\"\nEXTRA\n";
+        for ok in ["after = [\"t\"]\nwhen = \"{{steps.t.kind}} == bug\"\nprompt = \"n is {{ steps.t.n }}\"", "when = \"{{mode}} != x\""] {
+            try_load(&rf.replace("EXTRA", ok), &[]).unwrap();
+        }
+        for (extra, msg) in [
+            ("prompt = \"{{steps.t.kind}}\"", "does not wait for 't'"),
+            ("after = [\"t\"]\nprompt = \"{{steps.t.nope}}\"", "declares outputs"),
+            ("after = [\"t\"]\nprompt = \"{{steps.t}}\"", "bad placeholder"),
+            ("after = [\"t\"]\nthread = \"{{steps.t.kind}}\"", "cannot be used in agent, thread"),
+            ("after = [\"t\"]\nwhen = \"{{steps.t.kind}} == bgu\"", "with 'bgu', but it is one of"),
+            ("after = [\"t\"]\nwhen = \"{{steps.t.kind}}\"", "when must be"),
+            ("[steps.outputs]\nx = \"int\"", "output x must be"),
+        ] {
+            let m = err_of(&rf.replace("EXTRA", extra), &[]);
+            assert!(m.contains(msg), "{m} !~ {msg}");
+        }
         let ck = "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[steps.check]\nEXTRA\n";
         for (extra, msg) in [
             ("max_attempts = 2", "check needs command = [...] or agent"),

@@ -184,6 +184,35 @@ fn agent_check_gates_a_loop() {
 }
 
 #[test]
+fn outputs_choose_the_branch_and_reach_later_steps() {
+    let t = T::new();
+    let save = t.script_file("save", "import os, sys\nfrom pathlib import Path\n(Path(os.environ['RUN_DIR']) / 'got.txt').write_text(sys.argv[1])\n");
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"triage\"\n{AG}\n[steps.outputs]\nkind = [\"bug\", \"idea\"]\nn = \"number\"\n[steps.retry]\nmax_attempts = 2\n\
+        [[steps]]\nid = \"fix\"\nafter = [\"triage\"]\nwhen = \"{{{{steps.triage.kind}}}} == bug\"\n{AG}\n\
+        [[steps]]\nid = \"build\"\nafter = [\"triage\"]\nwhen = \"{{{{steps.triage.kind}}}} == idea\"\n{AG}\n\
+        [[steps]]\nid = \"try-build\"\nafter = [\"build\"]\n{AG}\n\
+        [[steps]]\nid = \"end\"\nafter = [\"fix\", \"try-build\"]\n[steps.run]\ncommand = [\"{save}\", \"{{{{steps.triage.kind}}}}-{{{{ steps.triage.n }}}}\"]\n"));
+    // a wrong value is rejected with feedback, then the corrected one is used
+    t.plan(json!({"triage": [{"write": {"outputs/triage.json": "{\"kind\": \"bgu\", \"n\": 3}"}},
+                             {"write": {"outputs/triage.json": "{\"kind\": \"bug\", \"n\": 3}"}, "require_feedback": "must be one of"}]}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("triage", "passed"), ("fix", "passed"), ("build", "not_needed"), ("try-build", "not_needed"), ("end", "passed")]));
+    assert_eq!(s, "passed");
+    assert_eq!(t.steps_called(), ["triage", "triage", "fix"]);
+    let dir = std::path::PathBuf::from(e.state().unwrap().run(&rid).unwrap().unwrap().run_dir);
+    assert_eq!(std::fs::read_to_string(dir.join("got.txt")).unwrap(), "bug-3");
+}
+
+#[test]
+fn missing_outputs_fail_the_step() {
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.outputs]\nx = \"text\"\n"));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "failed");
+    assert!(e.state().unwrap().step(&rid, "a").unwrap().reason.contains("$FLOW_OUTPUTS is missing"));
+}
+
+#[test]
 fn hard_fail_does_not_retry_transient_does_and_soft_fail_counts() {
     let t = T::new();
     t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"b\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"c\"\n{AG}\n[steps.retry]\nmax_attempts = 2\non_exhausted = \"continue\"\n[[steps]]\nid = \"d\"\nafter = [\"c\"]\n{AG}\n"));

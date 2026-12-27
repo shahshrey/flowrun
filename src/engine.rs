@@ -24,7 +24,7 @@ pub fn flowrun_exe() -> String {
     std::env::current_exe().map(|p| posix(pstr(&p))).unwrap_or_else(|_| "flowrun".into())
 }
 
-pub const RUN_SCOPED_ENV: [&str; 2] = ["FLOW_OUTCOME", "FLOW_ITERATION"];
+pub const RUN_SCOPED_ENV: [&str; 3] = ["FLOW_OUTCOME", "FLOW_ITERATION", "FLOW_OUTPUTS"];
 pub const OUTCOME_PY: &str = include_str!("../outcome.py");
 
 #[derive(Debug, Clone)]
@@ -149,6 +149,50 @@ fn acceptance(c: &fl::Check, resolved: &[String]) -> String {
     }
     if c.agent.is_some() {
         out.push_str(&format!("- An independent reviewer judges the result: {}\n", c.prompt));
+    }
+    out
+}
+
+fn outputs_file(run_dir: &Path, path: &str) -> PathBuf {
+    run_dir.join("outputs").join(format!("{}.json", pyfmt::safe_name(path)))
+}
+
+/// Start an attempt without the values of an earlier one.
+fn clear_outputs(run_dir: &Path, path: &str) -> R<PathBuf> {
+    let p = outputs_file(run_dir, path);
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    match std::fs::remove_file(&p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(p),
+    }
+}
+
+/// Read and validate what a step reported. The error text is feedback for the next attempt.
+fn read_outputs(file: &Path, want: &[(String, fl::OutType)]) -> Result<serde_json::Map<String, J>, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("outputs file $FLOW_OUTPUTS is missing or unreadable: {e}"))?;
+    let d = match serde_json::from_str::<J>(text.trim_start_matches('\u{feff}')) {
+        Ok(J::Object(d)) => d,
+        Ok(_) => return Err("$FLOW_OUTPUTS must hold one JSON object".into()),
+        Err(e) => return Err(format!("$FLOW_OUTPUTS is not valid JSON: {e}")),
+    };
+    for (k, t) in want {
+        match d.get(k) {
+            None => return Err(format!("output {} is missing; it must be {}", repr(k), t.describe())),
+            Some(v) if !t.accepts(v) => return Err(format!("output {} is {v}; it must be {}", repr(k), t.describe())),
+            _ => {}
+        }
+    }
+    if let Some(k) = d.keys().find(|k| !want.iter().any(|(w, _)| w == *k)) {
+        return Err(format!("output {} is not declared by this step", repr(k)));
+    }
+    Ok(d)
+}
+
+/// Tell the agent which values to report.
+fn outputs_request(want: &[(String, fl::OutType)]) -> String {
+    let mut out = String::from("\n\n## Values to report\nBefore you finish, write one JSON object to the file \"$FLOW_OUTPUTS\" with exactly these keys:\n");
+    for (k, t) in want {
+        out.push_str(&format!("- {k}: {}\n", t.describe()));
     }
     out
 }
@@ -716,6 +760,12 @@ impl Engine {
                         progressed = true;
                         continue;
                     }
+                    if let Some(why) = self.not_needed(rid, run_dir, s, prefix, &needs)? {
+                        self.finish(rid, &path, "not_needed", &[F::Reason(why)])?;
+                        stat.insert(s.id.clone(), "not_needed".into());
+                        progressed = true;
+                        continue;
+                    }
                     st.update_step(rid, &path, &[F::Status("running"), F::Started(Some(now()))])?;
                     stat.insert(s.id.clone(), "running".into());
                     running.insert(s.id.clone());
@@ -820,9 +870,58 @@ impl Engine {
         Ok(())
     }
 
+    /// Fill in `{{steps.<id>.<output>}}`. The nearest step with that id wins, from the step's own
+    /// list outwards; a step that did not pass (for example not needed) has empty values.
+    fn render(&self, rid: &str, run_dir: &Path, prefix: &str, text: &str) -> R<String> {
+        fl::render_refs(text, &mut |id, name| {
+            let all = self.st().step_statuses(rid)?;
+            let mut pre = prefix;
+            let path = loop {
+                let p = format!("{pre}{id}");
+                if all.contains_key(&p) {
+                    break p;
+                }
+                if pre.is_empty() {
+                    return Err(Error::Other(format!("no step {} to read {name} from", repr(id))));
+                }
+                pre = pre[..pre.len() - 1].rfind('/').map_or("", |i| &pre[..=i]);
+            };
+            if all[&path] != "passed" {
+                return Ok(String::new());
+            }
+            let text = std::fs::read_to_string(outputs_file(run_dir, &path))?;
+            let d: J = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| Error::Other(format!("outputs of {path}: {e}")))?;
+            match d.get(name) {
+                Some(J::String(s)) => Ok(s.clone()),
+                Some(v) => Ok(v.to_string()),
+                None => Err(Error::Other(format!("step {path} has no output {}", repr(name)))),
+            }
+        })
+    }
+
+    fn render_step(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str) -> R<Step> {
+        let mut s = s.clone();
+        for t in s.texts_mut() {
+            *t = self.render(rid, run_dir, prefix, t)?;
+        }
+        Ok(s)
+    }
+
+    /// Why this ready step need not run, if so.
+    fn not_needed(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, needs: &[&str]) -> R<Option<String>> {
+        if !s.is_finally() && !needs.is_empty() && needs.iter().all(|n| *n == "not_needed") {
+            return Ok(Some("nothing it waits for was needed".into()));
+        }
+        let Some(w) = &s.when else { return Ok(None) };
+        let left = self.render(rid, run_dir, prefix, &w.left)?;
+        let right = self.render(rid, run_dir, prefix, &w.right)?;
+        Ok(((left == right) != w.equal).then(|| format!("when {} is false ({} vs {})", w.text(), repr(head(&left, 100)), repr(head(&right, 100)))))
+    }
+
     fn run_step_safe(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, feedback: &str) -> R<()> {
         let path = format!("{prefix}{}", s.id);
-        if let Err(e) = self.run_step(rid, run_dir, s, prefix, feedback) {
+        let r = self.render_step(rid, run_dir, s, prefix).and_then(|s| self.run_step(rid, run_dir, &s, prefix, feedback));
+        if let Err(e) = r {
             let st = self.st();
             st.event(rid, Some(&path), "engine_error", &format!("Traceback: {e}"))?;
             self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(format!("engine error: {e}"))])?;
@@ -880,6 +979,11 @@ impl Engine {
             };
             if res != "pass" && aborted() {
                 return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+            }
+            if res == "pass" && !s.outputs.is_empty() {
+                if let Err(why) = read_outputs(&outputs_file(run_dir, &path), &s.outputs) {
+                    (res, fclass, reason) = fail("transient", why);
+                }
             }
             if res == "pass" && s.check.is_some() {
                 let r = match self.check(rid, run_dir, s, &path, n, abort) {
@@ -978,10 +1082,12 @@ impl Engine {
             }
             None => s.prompt.clone(),
         };
+        let task = if s.outputs.is_empty() { task } else { format!("{}{}", pystrip(&task), outputs_request(&s.outputs)) };
+        let outputs = clear_outputs(run_dir, path)?;
         let mut res: Option<ag::AgentResult> = None;
         for fresh_retry in [false, true] {
             let prompt = ag::build_prompt(spec, &s.title, &task, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
-            let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(&outcome_file))]);
+            let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(&outcome_file)), ("FLOW_OUTPUTS", posix(pstr(&outputs)))]);
             let workdir = run_dir.join("work");
             let _ = std::fs::create_dir(&workdir);
             {
@@ -1072,7 +1178,8 @@ impl Engine {
         let cmd = self.resolve_cmd(&ex.command);
         let safe = pyfmt::safe_name(path);
         let timeout = s.timeout.filter(|t| *t != 0.0).unwrap_or(ex.timeout);
-        let r = ag::run_process(&cmd, None, &self.env(run_dir, rid, path, &[]), run_dir, timeout, &unique(&run_dir.join("logs").join(format!("{safe}.{n}.log"))), abort)?;
+        let env = self.env(run_dir, rid, path, &[("FLOW_OUTPUTS", posix(pstr(&clear_outputs(run_dir, path)?)))]);
+        let r = ag::run_process(&cmd, None, &env, run_dir, timeout, &unique(&run_dir.join("logs").join(format!("{safe}.{n}.log"))), abort)?;
         self.st().event_j(rid, Some(path), "exec_exit",
                           &json!({"rc": r.rc, "timed_out": r.timed_out, "out": tail(&r.stdout, 600), "err": tail(&r.stderr, 600)}))?;
         if r.rc == 0 && !r.timed_out {
@@ -1129,6 +1236,11 @@ impl Engine {
         review.agent = Some(agent.to_string());
         review.thread = None;
         review.check = None;
+        if !s.outputs.is_empty() {
+            let values = std::fs::read_to_string(outputs_file(run_dir, path))?;
+            review.prompt.push_str(&format!("\n### Values the other agent reported\n{}\n", pystrip(&values)));
+            review.outputs = vec![];
+        }
         review.timeout = c.timeout;
         let (res, class, reason) = self.agent_attempt(rid, run_dir, &review, &format!("{path}.check"), n, "", abort)?;
         let v = match (res.as_str(), class.as_str()) {

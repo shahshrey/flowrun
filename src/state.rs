@@ -43,8 +43,9 @@ create table if not exists for_each_rejects (
 );
 ";
 
-pub const DONE: [&str; 4] = ["passed", "soft_failed", "failed", "skipped"];
-pub const OK: [&str; 2] = ["passed", "soft_failed"];
+/// `not_needed`: the step's `when` was false, or every step it waits for was not needed.
+pub const DONE: [&str; 5] = ["passed", "soft_failed", "failed", "skipped", "not_needed"];
+pub const OK: [&str; 3] = ["passed", "soft_failed", "not_needed"];
 
 pub fn is_done(s: &str) -> bool {
     DONE.contains(&s)

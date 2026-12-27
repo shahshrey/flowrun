@@ -123,6 +123,8 @@ Key step fields:
   - With both, the script runs first, so no review is spent on failing tests
   - `max_attempts = 2`: a rejected attempt runs again with the check's output. A check that gives no verdict (exit 75, reviewer crash) is tried 3 times and does not use up an attempt
   - `timeout = "30s"`
+- Outputs: `[steps.outputs]` declares values that an agent or run step must report, for example `kind = ["bug", "idea"]` (one of these), `summary = "text"`, or `"number"`, `"boolean"`, `"list"`. The step writes them as one JSON object to `$FLOW_OUTPUTS`; flowrun checks them. A later step uses `{{steps.<id>.kind}}` in its prompt, command, check, `items` or `item_vars`, and must wait for that step
+- When: `when = "{{steps.triage.kind}} == bug"` (or `!=`) runs the step only if it is true. Otherwise its status is `not_needed`, which does not fail the run. A step is also not needed when nothing it waits for was needed
 - Retry: `[steps.retry]` with `max_attempts = 2`, `on_exhausted = "fail" | "continue"`, `backoff = "2s"` (optional exponential backoff)
 - Loop: `[[steps.loop]]` + `[steps.check]`. When the check fails, its output goes to the loop's first steps (those without `after`); later steps, such as a reviewer, start without it
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`

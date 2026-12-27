@@ -11,6 +11,8 @@ Breaking changes to flow files. Runs started with 0.1.0 cannot be resumed.
 
 New:
 
+- `[steps.outputs]`: steps report checked values that later steps use as `{{steps.<id>.<name>}}`.
+- `when`: run a step only if a comparison is true. Otherwise it is `not_needed`, and the run can still pass.
 - Agent checks: `[steps.check]` with `agent` and `prompt` lets an independent reviewer accept or reject a step.
 - Agents see how their step is checked before they start, and may choose which files to change.
 - A check that cannot judge (exit 75, reviewer crash) no longer uses up an attempt.

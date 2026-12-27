@@ -304,6 +304,12 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
             let by: Vec<String> = script.into_iter().chain(c.agent.iter().map(|a| format!("agent:{a}"))).collect();
             bits.push(format!("check={} (x{})", by.join(" + "), c.max_attempts));
         }
+        if let Some(c) = &s.when {
+            bits.push(format!("when={}", c.text()));
+        }
+        if !s.outputs.is_empty() {
+            bits.push(format!("outputs={}", s.outputs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(",")));
+        }
         if let Some(r) = &s.retry {
             bits.push(format!("retry=x{} ({})", r.max_attempts, r.on_exhausted));
         }
