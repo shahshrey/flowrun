@@ -994,6 +994,43 @@ fn a_batch_whose_items_all_finished_is_not_stopped_by_the_limit() {
 }
 
 #[test]
+fn steps_behind_a_failure_are_not_stopped_by_the_limit() {
+    for (mode, bad, want) in [("continue", "work@2", ["passed", "failed"]), ("stop", "work@1", ["failed", "skipped"])] {
+        let t = T::new();
+        t.fake_claude();
+        for_each_flows(&t, mode, 1);
+        let p = t.flows.join("item.toml");
+        let more = format!("[[steps]]\nid = \"b\"\nafter = [\"work\"]\n{AG}\n[[steps]]\nid = \"c\"\nafter = [\"b\"]\n{AG}\n");
+        std::fs::write(&p, std::fs::read_to_string(&p).unwrap() + &more).unwrap();
+        add_limits(&t, "batch", "cost_usd = 1.0");
+        t.plan(json!({"*": {"cost": 0.0}, "work": {"cost": 0.1}, bad: {"cost": 1.0, "outcome": "fail x"}}));
+        let e = t.engine();
+        let rid = start_batch(&t, &e, 2);
+        e.execute(&rid).unwrap();
+        assert_eq!(kids(&e, &rid), want, "{mode}: {}", reason(&e, &rid));
+        let batch = e.state().unwrap().step(&rid, "run-items").unwrap();
+        assert_eq!(batch.status, if mode == "stop" { "failed" } else { "soft_failed" }, "{}", batch.reason);
+    }
+}
+
+#[test]
+fn a_failure_in_a_loop_or_a_resumed_thread_that_reaches_the_limit_is_kept() {
+    let t = T::new();
+    t.fake_claude();
+    t.flow("f", &format!("flow = \"f\"\n[limits]\ncost_usd = 1.0\n[[steps]]\nid = \"l\"\n[steps.check]\nagent = \"checker\"\nprompt = \"OK?\"\nmax_attempts = 3\n[[steps.loop]]\nid = \"w\"\n{AG}\n"));
+    t.plan(json!({"w": {"cost": 1.2, "outcome": "fail x"}}));
+    let (e, rid, _) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("l", "failed"), ("l/w", "failed")]));
+    // the CLI ends with an error after the agent recorded its failure
+    let t = T::new();
+    t.fake_claude();
+    t.flow("f", &format!("flow = \"f\"\n[limits]\ncost_usd = 1.0\n[[steps]]\nid = \"a\"\n{AG}\nthread = \"t\"\n[[steps]]\nid = \"b\"\nafter = [\"a\"]\n{AG}\nthread = \"t\"\n"));
+    t.plan(json!({"a": {"cost": 0.5}, "b": {"cost": 1.2, "outcome": "fail x", "exit": 1}}));
+    let (e, rid, _) = t.run("f");
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "passed"), ("b", "failed")]));
+}
+
+#[test]
 fn the_time_of_finally_steps_is_saved_while_they_run() {
     let t = T::new();
     t.flow("f", &(chain("[limits]\ntime = \"2s\"", &["a"]) + &format!("[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n")));

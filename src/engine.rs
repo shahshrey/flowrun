@@ -152,6 +152,8 @@ const CHECK_TRIES: u32 = 3;
 /// Reasons of a step that was skipped because the whole run stops. A forced resume opens them again.
 const ABORTED: &str = "run aborted";
 const LIMITED: &str = "run limit reached";
+/// How the reason of a step starts that was skipped because a step before it failed.
+const AFTER_FAILED: &str = "after failed: ";
 /// Exit code of a script (EX_TEMPFAIL) that could not do its job right now.
 const TEMPFAIL: i64 = 75;
 
@@ -856,14 +858,19 @@ impl Engine {
                     }
                     let bad: Vec<String> = s.after.iter().zip(&needs).filter(|(_, x)| !is_ok(x)).map(|(n, _)| n.clone()).collect();
                     let path = format!("{prefix}{}", s.id);
-                    if aborting && !s.is_finally() {
+                    // behind a step that failed by itself: not the stop's doing, and a forced resume leaves it
+                    let mut failed_before = false;
+                    for n in bad.iter().filter(|_| aborting) {
+                        failed_before |= stat[n] == "failed" || st.step(rid, &format!("{prefix}{n}"))?.reason.starts_with(AFTER_FAILED);
+                    }
+                    if aborting && !failed_before && !s.is_finally() {
                         self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())])?;
                         stat.insert(s.id.clone(), "skipped".into());
                         progressed = true;
                         continue;
                     }
                     if !bad.is_empty() && !s.is_finally() {
-                        self.finish(rid, &path, "skipped", &[F::Reason(format!("after failed: {}", list_repr(&bad)))])?;
+                        self.finish(rid, &path, "skipped", &[F::Reason(format!("{AFTER_FAILED}{}", list_repr(&bad)))])?;
                         stat.insert(s.id.clone(), "skipped".into());
                         progressed = true;
                         continue;
@@ -1272,7 +1279,8 @@ impl Engine {
             let failed = r.rc != 0 && !r.timed_out;
             res = Some(r);
             if let Some(old) = sid.clone() {
-                if failed && !abort.is_some_and(|f| f()) && !outcome_file.exists() && !fresh_retry {
+                let stopping = !s.is_finally() && st.stopping(rid)?.is_some();
+                if failed && !stopping && !outcome_file.exists() && !fresh_retry {
                     // A resumed session can be gone: start a fresh one once (never after a timeout or an abort).
                     st.drop_session(rid, &spec.name, &grp)?;
                     st.event_j(rid, Some(path), "session_reset", &json!({"old": old}))?;
@@ -1288,7 +1296,7 @@ impl Engine {
             let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, &ag::reminder(spec), Some(&id), &outcome_file, timeout, abort)? else {
                 return Ok(fail("transient", "not started: the run stops"));
             };
-            if outcome_file.exists() || r.timed_out || abort.is_some_and(|f| f()) {
+            if outcome_file.exists() || r.timed_out {
                 res = r;
             }
         }
@@ -1589,7 +1597,7 @@ impl Engine {
                     st.event_j(rid, Some(&path), "loop_pass_resumed", &json!({"n": n}))?;
                 }
                 let (status, reason) = self.run_steps(rid, run_dir, &s.loop_steps, &sub, &feedback)?;
-                if status == "aborted" || (status != "passed" && aborted()) {
+                if status == "aborted" {
                     return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
                 }
                 if status != "passed" {
@@ -1873,7 +1881,7 @@ impl Engine {
                 return Ok(());
             }
             self.child(c);
-            if fe.on_item_fail == "stop" && status_of(c)? != "passed" && !stopped(c)? {
+            if fe.on_item_fail == "stop" && status_of(c)? == "failed" {
                 stop.store(true, Ordering::SeqCst);
             }
             Ok(())
