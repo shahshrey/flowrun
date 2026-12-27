@@ -110,6 +110,15 @@ def kill_tree(pid: int) -> None:
                 pass
 
 
+def crash(pid: int) -> None:
+    """Kill only the runner, as a crash does. On Windows, killing the tree ends the agent first, and a
+    busy runner then still has the time to record that as a failed step."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        kill_tree(pid)
+
+
 class Base(unittest.TestCase):
     maxDiff = None
 
@@ -629,7 +638,7 @@ class AgentSteps(Base):
         self.assertEqual(self.final("r")["by"]["s"]["status"], "failed")
 
     def test_timeout_kills_and_retries(self):
-        self.one('timeout = "1s"\n[steps.retry]\nmax_attempts = 2')
+        self.one('timeout = "5s"\n[steps.retry]\nmax_attempts = 2')  # attempt 2 must fit, also on a busy machine
         self.plan({"s": [{"sleep": 20}, {"outcome": "pass"}]})
         t0 = time.time()
         self.start("a", "r")
@@ -856,6 +865,47 @@ class Loops(Base):
 
 
 # ===================================================================== starter project
+class SmallThings(Base):
+    ONE = f"""
+        flow = "one"
+        [[steps]]
+        id = "a"
+        {AGENT}
+    """
+
+    def test_logs_short_follow_flag(self):
+        self.flow("one", self.ONE)
+        self.start("one", "r")
+        p = self.cli("logs", "r", "-f")
+        self.assertEqual(p.returncode, 0, p.out)
+
+    def test_bare_command_names_every_command(self):
+        p = self.cli()
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertIn("{init,show,start,resume,status,logs,abort,events,done}", p.stderr)
+
+    def test_unknown_keys_in_agents_toml_exit_2(self):
+        self.flow("one", self.ONE)
+        for extra, needle in (("[agents.typo]\nmodle = 'x'", "'modle'"), ("[providers.codex]\nmodle = 'x'", "'modle'"),
+                              ("[providers.codx]\nmodel = 'x'", "'codx'"), ("[agent.x]\nmodel = 'x'", "'agent'")):
+            (self.agents / "typo.md").write_text("x", encoding="utf-8")
+            (self.agents / "agents.toml").write_text(AGENTS_TOML + extra + "\n", encoding="utf-8")
+            p = self.cli("show", "one")
+            self.assertEqual(p.returncode, 2, extra + p.out)
+            self.assertIn(needle, p.stderr)
+            self.assertIn("allowed", p.stderr)
+
+    def test_agent_command_may_be_a_script_in_the_project(self):
+        self.pyscript("ag", """
+            import os, subprocess, sys
+            sys.stdin.read()
+            subprocess.run([os.environ["FLOWRUN"], "done", "pass"], check=True)
+        """)
+        (self.agents / "agents.toml").write_text(AGENTS_TOML.replace("[default]", '[default]\ncommand = ["scripts/ag.py"]'), encoding="utf-8")
+        self.flow("one", self.ONE)
+        self.start("one", "r", env={"FLOW_AGENT_COMMAND": None})
+
+
 class Starter(Base):
     def test_init_pins_no_model(self):
         """A pinned model breaks the quick start for accounts that cannot use it."""
@@ -1039,6 +1089,8 @@ class ForEach(Base):
         self.assertEqual(self.final("b.1")["status"], "failed")
         for i in (2, 3):
             self.assertEqual(self.status(f"b.{i}")[0], "skipped")
+        self.assertIn("1/3 item(s) failed: ['b.1']; 2 not started", self.final("b")["reason"])
+        for i in (2, 3):
             self.assertFalse((self.runs / f"b.{i}" / "flow_status.json").exists())
 
     def test_max_items_exceeded_starts_nothing(self):
@@ -1236,7 +1288,7 @@ class AbortResume(Base):
         p = self.start("rs", "r", "--detach")
         pid = self.detached_pid(p)
         self.wait_for(lambda: self.calls("second"), 30, "second step started")
-        kill_tree(pid)
+        crash(pid)
         time.sleep(1.0)
         st, steps = self.status("r")
         self.assertEqual(st, "running", "a killed runner leaves the run running")
@@ -1419,7 +1471,7 @@ class RunLimits(Base):
         self.plan({"a": [{"sleep": 60}, {}], "b": {"sleep": 60}})
         pid = self.detached_pid(self.start("lim", "r", "--detach"))
         self.wait_for(lambda: self.limits_json("r")["time_used_s"] >= 2, 30, "saved time")
-        kill_tree(pid)
+        crash(pid)
         time.sleep(1.0)
         used = self.limits_json("r")["time_used_s"]
         time.sleep(2.0)

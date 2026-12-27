@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Breaking changes to flow files. Runs started with 0.1.0 cannot be resumed.
+Breaking changes to flow files. A run started with 0.1.0 cannot be resumed if its flow uses a key that was renamed or removed.
 
 - `[[steps.substeps]]` is now `[[steps.loop]]`.
 - `cleanup` is now `finally`.
@@ -32,6 +32,8 @@ Fixes:
 - `timeout` and `finally` on a loop or batch step had no (or only a partial) effect. They are errors now.
 - Fixed: `flowrun init` pinned a Claude model that is not available to every account, so the quick start could fail. No model is pinned now.
 - Fixed: in a loop, a failed check's output was also sent to later steps, so an independent reviewer was told to "fix" the previous verdict. Only the loop's first steps get it now.
+- A misspelled section or key in `agents.toml` is an error now. Before, it was ignored.
+- Fixed: a relative script in an agent's `command` was not found, `logs -f` was refused, and with `on_item_fail = "stop"` the items that never started were counted as failed.
 - An agent that waits for a free slot now stops waiting as soon as the run is aborted.
 
 ## 0.1.0

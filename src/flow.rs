@@ -425,7 +425,7 @@ pub struct Flow {
     pub prompt_files: Vec<(String, String)>,
 }
 
-fn keys(where_: &str, d: &Table, allowed: &[&str]) -> R<()> {
+pub fn keys(where_: &str, d: &Table, allowed: &[&str]) -> R<()> {
     let bad: BTreeSet<&str> = d.keys().map(|k| k.as_str()).filter(|k| !allowed.contains(k)).collect();
     if !bad.is_empty() {
         let mut al: Vec<&str> = allowed.to_vec();
@@ -436,7 +436,7 @@ fn keys(where_: &str, d: &Table, allowed: &[&str]) -> R<()> {
     Ok(())
 }
 
-fn as_table<'a>(where_: &str, v: &'a T) -> R<&'a Table> {
+pub fn as_table<'a>(where_: &str, v: &'a T) -> R<&'a Table> {
     v.as_table().ok_or_else(|| Error::Flow(format!("{where_}: must be a table, got {}", trepr(v))))
 }
 

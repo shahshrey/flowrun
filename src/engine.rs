@@ -432,7 +432,11 @@ impl Engine {
 
     /// An agent with the CLI, model, effort and context that a step (or its reviewer) runs it with.
     fn spec_for(&self, agent: &str, cli: &fl::Cli) -> Option<AgentSpec> {
-        Some(ag::for_step(self.agent(agent)?, cli, self.cfg.home_cfg.provider.as_deref(), self.forced_provider(), &self.providers))
+        let mut spec = ag::for_step(self.agent(agent)?, cli, self.cfg.home_cfg.provider.as_deref(), self.forced_provider(), &self.providers);
+        if !spec.command.is_empty() {
+            spec.command = self.resolve_cmd(&spec.command);
+        }
+        Some(spec)
     }
 
     /// One CLI cannot continue another CLI's conversation.
@@ -1321,7 +1325,7 @@ impl Engine {
         Ok(Some(r))
     }
 
-    /// Shared command resolution for `[steps.run]` and `[steps.check]`:
+    /// Shared command resolution for `[steps.run]`, `[steps.check]`, agents and decisions:
     /// expands `$PY`/`{py}`, resolves relative script paths against `FLOW_HOME` (files only, never directories),
     /// and auto-prefixes `.py` and `.sh` scripts.
     fn resolve_cmd(&self, raw: &[String]) -> Vec<String> {
@@ -1872,10 +1876,13 @@ impl Engine {
         }
         let mut res = Map::new();
         let mut failed: Vec<String> = vec![];
+        let mut not_started = 0;
         for c in &child_ids {
             let x = status_of(c)?;
-            if x != "passed" {
-                failed.push(c.clone());
+            match x.as_str() {
+                "passed" => {}
+                "skipped" => not_started += 1,
+                _ => failed.push(c.clone()),
             }
             res.insert(c.clone(), J::String(x));
         }
@@ -1885,13 +1892,17 @@ impl Engine {
             drifted.sort_by_key(|x| x.0);
             return self.finish(rid, &path, "failed", &hard(format!("for_each: files referenced by items changed after validation: {}; remaining items were not started", drift_text(&drifted))));
         }
-        if !failed.is_empty() && st.stopping(rid)?.is_some() {
+        let all_passed = failed.is_empty() && not_started == 0;
+        if !all_passed && st.stopping(rid)?.is_some() {
             return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
         }
-        if failed.is_empty() {
+        if all_passed {
             return self.finish(rid, &path, "passed", &[]);
         }
-        let msg = format!("{}/{} item(s) failed: {}", failed.len(), child_ids.len(), list_repr(&failed));
+        let mut msg = format!("{}/{} item(s) failed: {}", failed.len(), child_ids.len(), list_repr(&failed));
+        if not_started > 0 {
+            msg.push_str(&format!("; {not_started} not started"));
+        }
         if fe.on_item_fail == "continue" && failed.len() < child_ids.len() {
             return self.finish(rid, &path, "soft_failed", &[F::Reason(msg)]);
         }

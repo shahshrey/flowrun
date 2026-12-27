@@ -10,4 +10,4 @@
 ## Environment Variables and Artifacts
 - By default, steps inherit the parent process environment minus `clear_env` (from `flowrun.toml`).
 - To restrict inherited variables to an explicit allowlist, set `inherit_env = ["PATH", "HOME", ...]` in `flowrun.toml`.
-- Run directories (`flow-runs/<run_id>/`) store prompts, logs, `vars.json`, and `prompts.json` on disk. Do not pass secrets as flow variables or print them in step output.
+- Run directories (`flow-runs/<run_id>/`) store prompts, logs, `vars.json`, and `prompts.json` on disk. `flow-runs/flowrun.db` also stores variables, step outputs and parts of the output. Do not pass secrets as flow variables or print them in step output.

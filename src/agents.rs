@@ -139,12 +139,37 @@ fn str_list(v: Option<&toml::Value>) -> Vec<String> {
     }
 }
 
+const AGENT_KEYS: &[&str] = &["provider", "model", "effort", "context", "max_parallel", "timeout_s", "max_budget_usd", "command"];
+
+/// A misspelled section or key in agents.toml is an error, as it is in a flow.
+fn check_keys(cfg: &toml::Table) -> R<()> {
+    use crate::flow::{as_table, keys};
+    keys("agents.toml", cfg, &["default", "agents", "providers", "decisions"])?;
+    if let Some(d) = cfg.get("default") {
+        keys("agents.toml [default]", as_table("agents.toml [default]", d)?, AGENT_KEYS)?;
+    }
+    for (section, allowed) in [("agents", AGENT_KEYS), ("providers", &["model", "effort", "context", "args"][..])] {
+        let Some(all) = cfg.get(section) else { continue };
+        let w = format!("agents.toml [{section}]");
+        let all = as_table(&w, all)?;
+        if section == "providers" {
+            keys(&w, all, PROVIDERS)?;
+        }
+        for (name, t) in all {
+            let w = format!("agents.toml [{section}.{name}]");
+            keys(&w, as_table(&w, t)?, allowed)?;
+        }
+    }
+    Ok(())
+}
+
 /// <agents dir>/agents.toml + <name>.md role prompts -> specs (in file order).
 pub fn load_agents(agents_dir: &Path, provider_override: Option<&str>, command_override: Option<&[String]>) -> R<Vec<AgentSpec>> {
     let cfg_path = agents_dir.join("agents.toml");
     let text = std::fs::read_to_string(&cfg_path)
         .map_err(|e| Error::Other(format!("{}: {}", py_oserror(&e), repr(&pyfmt::pstr(&cfg_path)))))?;
     let cfg: toml::Table = toml::from_str(&text).map_err(|e| Error::Other(format!("{}: {}", cfg_path.display(), e.to_string().trim_end())))?;
+    check_keys(&cfg)?;
     let empty = toml::Table::new();
     let default = cfg.get("default").and_then(|v| v.as_table()).unwrap_or(&empty);
     let providers = cfg.get("providers").and_then(|v| v.as_table()).unwrap_or(&empty);

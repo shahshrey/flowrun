@@ -134,6 +134,10 @@ fn parse(cmd: &str, spec: &Spec, argv: &[String]) -> Args {
                 if x == "-h" {
                     help(cmd);
                 }
+                if spec.flags.contains(&x.as_str()) {
+                    a.flags.push(x.clone());
+                    continue;
+                }
                 usage_error(cmd, &format!("unrecognized arguments: {x}"));
             }
             a.pos.push(x.clone());
@@ -566,7 +570,7 @@ fn cmd_done(argv: &[String]) -> i32 {
 
 fn run(argv: Vec<String>) -> Result<i32, Error> {
     if argv.is_empty() {
-        eout(&format!("usage: {PROG} [-h] {{show,start,resume,status,abort,events,done}} ...\n{PROG}: error: the following arguments are required: cmd"));
+        eout(&format!("usage: {PROG} [-h] {{init,show,start,resume,status,logs,abort,events,done}} ...\n{PROG}: error: the following arguments are required: cmd"));
         return Ok(2);
     }
     let cmd = argv[0].as_str();
