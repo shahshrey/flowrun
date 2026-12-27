@@ -13,11 +13,11 @@ use toml::{Table, Value as T};
 const TOP_KEYS: &[&str] = &["flow", "description", "context_file", "vars", "steps"];
 const STEP_KEYS: &[&str] = &[
     "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
-    "kind", "group", "on_fail", "cleanup",
-    "check", "retry", "run", "for_each", "substeps", "timeout",
+    "group", "on_fail", "finally",
+    "check", "retry", "run", "for_each", "loop", "timeout",
 ];
 const CHECK_KEYS: &[&str] = &["command", "max_attempts", "timeout"];
-const RETRY_KEYS: &[&str] = &["max_attempts", "on_fail", "backoff"];
+const RETRY_KEYS: &[&str] = &["max_attempts", "on_exhausted", "backoff"];
 const FOR_EACH_KEYS: &[&str] = &[
     "flow", "items", "items_key", "item_vars", "max_items",
     "on_item_fail", "parallel", "count", "verify", "allow_empty",
@@ -117,7 +117,7 @@ pub struct Check {
 #[derive(Debug, Clone)]
 pub struct Retry {
     pub max_attempts: i64,
-    pub on_fail: String, // "fail" | "continue"
+    pub on_exhausted: String, // "fail" | "continue"
     pub backoff: f64,    // base seconds for exponential backoff (0 = immediate)
 }
 
@@ -148,7 +148,6 @@ pub enum Kind {
     Run,
     Loop,
     ForEach,
-    Group,
 }
 
 impl Kind {
@@ -158,7 +157,6 @@ impl Kind {
             Kind::Run => "run",
             Kind::Loop => "loop",
             Kind::ForEach => "for_each",
-            Kind::Group => "group",
         }
     }
 }
@@ -171,16 +169,15 @@ pub struct Step {
     pub agent: Option<String>,
     pub thread: Option<String>,
     pub prompt: String,
-    pub is_group: bool,
     pub group: Option<String>,
     pub on_fail: Option<String>,
-    pub cleanup: bool,
-    pub cleanup_group: Option<String>,
+    pub finally: bool,
+    pub finally_group: Option<String>,
     pub check: Option<Check>,
     pub retry: Option<Retry>,
     pub for_each: Option<ForEach>,
     pub run: Option<RunCmd>,
-    pub substeps: Vec<Step>,
+    pub loop_steps: Vec<Step>,
     pub timeout: Option<f64>,
 }
 
@@ -192,9 +189,7 @@ impl Step {
         self.thread.as_deref().filter(|s| !s.is_empty())
     }
     pub fn kind(&self) -> Kind {
-        if self.is_group {
-            Kind::Group
-        } else if !self.substeps.is_empty() {
+        if !self.loop_steps.is_empty() {
             Kind::Loop
         } else if self.for_each.is_some() {
             Kind::ForEach
@@ -204,11 +199,8 @@ impl Step {
             Kind::Agent
         }
     }
-    pub fn is_cleanup(&self) -> bool {
-        self.cleanup
-    }
-    pub fn group_ref(&self) -> Option<&str> {
-        self.group.as_deref().or(self.cleanup_group.as_deref()).filter(|s| !s.is_empty())
+    pub fn is_finally(&self) -> bool {
+        self.finally
     }
 }
 
@@ -440,34 +432,27 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         other => return ferr(format!("{where_}: step id missing or not lowercase-hyphen: {}", other.map(trepr).unwrap_or("None".into()))),
     };
     let w = format!("{where_} ({sid})");
-    let raw_substeps: Vec<T> = match raw.get("substeps") {
+    let raw_loop: Vec<T> = match raw.get("loop") {
         Some(T::Array(a)) => a.clone(),
         Some(v) if truthy(Some(v)) => vec![v.clone()],
         _ => vec![],
     };
     let mut without = raw.clone();
-    without.remove("substeps");
+    without.remove("loop");
     let d = match sub_all(&T::Table(without), values, &w)? {
         T::Table(t) => t,
         _ => unreachable!(),
     };
 
-    let kind_str = opt_str(&d, "kind", &w)?;
-    if let Some(ref ks) = kind_str {
-        if ks != "group" {
-            return ferr(format!("{w}: kind must be \"group\", got {}", repr(ks)));
-        }
-    }
-    let is_group = kind_str.as_deref() == Some("group");
     let agent = opt_str(&d, "agent", &w)?;
     let thread = opt_str(&d, "thread", &w)?;
     let group = opt_str(&d, "group", &w)?;
-    let (cleanup, cleanup_group) = match d.get("cleanup") {
+    let (finally, finally_group) = match d.get("finally") {
         None => (false, None),
         Some(T::Boolean(b)) => (*b, None),
         Some(T::String(s)) if !s.is_empty() => (true, Some(s.clone())),
         Some(T::String(_)) => (false, None),
-        Some(v) => return ferr(format!("{w}: cleanup must be true, false, or a group id, got {}", trepr(v))),
+        Some(v) => return ferr(format!("{w}: finally must be true, false, or a group id, got {}", trepr(v))),
     };
     let on_fail = opt_str(&d, "on_fail", &w)?;
     if let Some(ref of) = on_fail {
@@ -478,11 +463,8 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
             return ferr(format!("{w}: on_fail = \"stop_group\" requires group = \"<group id>\""));
         }
     }
-    if is_group && (group.is_some() || cleanup) {
-        return ferr(format!("{w}: a group step cannot also set group or cleanup"));
-    }
-    if group.is_some() && cleanup {
-        return ferr(format!("{w}: a step cannot set both group and cleanup"));
+    if group.is_some() && finally {
+        return ferr(format!("{w}: a step cannot set both group and finally"));
     }
 
     let prompt_inline = d.get("prompt").map(tstr);
@@ -497,12 +479,7 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         prompt_inline.unwrap_or_default()
     };
 
-    let mut after = str_list_strict(d.get("after"), "after", &w)?;
-    if let Some(ref cg) = cleanup_group {
-        if !after.contains(cg) {
-            after.push(cg.clone());
-        }
-    }
+    let after = str_list_strict(d.get("after"), "after", &w)?;
 
     let mut st = Step {
         id: sid.clone(),
@@ -511,16 +488,15 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
         agent,
         thread,
         prompt,
-        is_group,
         group,
         on_fail,
-        cleanup,
-        cleanup_group,
+        finally,
+        finally_group,
         check: None,
         retry: None,
         for_each: None,
         run: None,
-        substeps: vec![],
+        loop_steps: vec![],
         timeout: None,
     };
     if d.contains_key("timeout") {
@@ -542,13 +518,13 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     if let Some(rv) = d.get("retry") {
         let r = as_table(&format!("{w} retry"), rv)?;
         keys(&format!("{w} retry"), r, RETRY_KEYS)?;
-        let of = r.get("on_fail").map(tstr).unwrap_or_else(|| "fail".into());
-        if r.get("on_fail").is_some_and(|v| !v.is_str()) || (of != "fail" && of != "continue") {
-            return ferr(format!("{w}: retry.on_fail must be fail or continue"));
+        let oe = r.get("on_exhausted").map(tstr).unwrap_or_else(|| "fail".into());
+        if r.get("on_exhausted").is_some_and(|v| !v.is_str()) || (oe != "fail" && oe != "continue") {
+            return ferr(format!("{w}: retry.on_exhausted must be fail or continue"));
         }
         st.retry = Some(Retry {
             max_attempts: r.get("max_attempts").map(py_int).transpose()?.unwrap_or(1),
-            on_fail: of,
+            on_exhausted: oe,
             backoff: parse_duration(r.get("backoff"), 0.0)?,
         });
     }
@@ -623,8 +599,8 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
             retry_codes: codes,
         });
     }
-    for (i, ch) in raw_substeps.iter().enumerate() {
-        st.substeps.push(step(ch, &format!("{w} substep {}", i + 1), values, flow_dir, frozen, collected)?);
+    for (i, ch) in raw_loop.iter().enumerate() {
+        st.loop_steps.push(step(ch, &format!("{w} loop step {}", i + 1), values, flow_dir, frozen, collected)?);
     }
     let mut kinds: Vec<&str> = vec![];
     for k in ["for_each", "run"] {
@@ -632,24 +608,21 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
             kinds.push(k);
         }
     }
-    if !raw_substeps.is_empty() {
-        kinds.push("substeps");
+    if !raw_loop.is_empty() {
+        kinds.push("loop");
     }
-    if st.is_group && !kinds.is_empty() {
-        return ferr(format!("{w}: a group step (kind = \"group\") cannot have {}", list_repr(&kinds)));
-    }
-    if !st.substeps.is_empty() && has_for_each(&st.substeps) {
+    if !st.loop_steps.is_empty() && has_for_each(&st.loop_steps) {
         return ferr(format!("{w}: for_each inside a check loop is not supported (its items would not re-run per pass)"));
     }
     if kinds.len() > 1 {
-        return ferr(format!("{w}: a step has at most one of for_each, run, substeps (has {})", list_repr(&kinds)));
+        return ferr(format!("{w}: a step has at most one of for_each, run, loop (has {})", list_repr(&kinds)));
     }
     let k = st.kind();
-    if k == Kind::Agent && st.agent().is_none() && !st.is_cleanup() {
+    if k == Kind::Agent && st.agent().is_none() && !st.is_finally() {
         return ferr(format!("{w}: agent step needs agent = \"<name>\" (or [steps.run])"));
     }
-    if k == Kind::Agent && st.is_cleanup() && st.agent().is_none() {
-        return ferr(format!("{w}: cleanup step needs agent or [steps.run]"));
+    if k == Kind::Agent && st.is_finally() && st.agent().is_none() {
+        return ferr(format!("{w}: finally step needs agent or [steps.run]"));
     }
     if k != Kind::Agent && st.agent().is_some() {
         return ferr(format!("{w}: {} step must not set agent", k.name()));
@@ -657,11 +630,11 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
     if k != Kind::Agent && (has_prompt || st.thread().is_some()) {
         return ferr(format!("{w}: {} step must not set prompt, prompt_file, or thread", k.name()));
     }
-    if matches!(k, Kind::Group | Kind::ForEach) && (st.check.is_some() || st.retry.is_some()) {
+    if k == Kind::ForEach && (st.check.is_some() || st.retry.is_some()) {
         return ferr(format!("{w}: a {} step cannot have a check or retry (the engine would not run it)", k.name()));
     }
     if k == Kind::Loop && st.check.is_none() {
-        return ferr(format!("{w}: a step with substeps needs a [steps.check] (the loop gate)"));
+        return ferr(format!("{w}: a step with [[steps.loop]] needs a [steps.check] (the loop gate)"));
     }
     if st.check.is_some() && st.retry.is_some() {
         return ferr(format!("{w}: check cannot combine with retry"));
@@ -670,7 +643,39 @@ fn step(raw_in: &T, where_: &str, values: &HashMap<String, String>, flow_dir: &P
 }
 
 fn has_for_each(steps: &[Step]) -> bool {
-    steps.iter().any(|s| s.for_each.is_some() || has_for_each(&s.substeps))
+    steps.iter().any(|s| s.for_each.is_some() || has_for_each(&s.loop_steps))
+}
+
+/// A group is the set of steps that share `group = "<name>"`. `after` and `finally` may name a
+/// group: here that becomes a dependency on each of its members.
+fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for s in steps.iter() {
+        if let Some(g) = &s.group {
+            groups.entry(g.clone()).or_default().push(s.id.clone());
+        }
+    }
+    if let Some(s) = steps.iter().find(|s| groups.contains_key(&s.id)) {
+        return ferr(format!("{where_}: {} is both a step id and a group name", repr(&s.id)));
+    }
+    for s in steps.iter_mut() {
+        let mut named = std::mem::take(&mut s.after);
+        if let Some(g) = &s.finally_group {
+            if !groups.contains_key(g) {
+                return ferr(format!("{where_}: step {} refers to unknown group {}", s.id, repr(g)));
+            }
+            named.push(g.clone());
+        }
+        for n in named {
+            for id in groups.get(&n).cloned().unwrap_or_else(|| vec![n]) {
+                if !s.after.contains(&id) {
+                    s.after.push(id);
+                }
+            }
+        }
+        expand_groups(&mut s.loop_steps, &format!("{where_}/{}", s.id))?;
+    }
+    Ok(())
 }
 
 fn graph_checks(steps: &[Step], where_: &str, agents: Option<&HashSet<String>>) -> R<()> {
@@ -691,19 +696,11 @@ fn graph_checks(steps: &[Step], where_: &str, agents: Option<&HashSet<String>>) 
                 return ferr(format!("{where_}: step {} uses unknown agent {}", s.id, repr(a)));
             }
         }
-        if !s.substeps.is_empty() {
-            graph_checks(&s.substeps, &format!("{where_}/{}", s.id), agents)?;
+        if !s.loop_steps.is_empty() {
+            graph_checks(&s.loop_steps, &format!("{where_}/{}", s.id), agents)?;
         }
     }
     topo(steps, where_)?;
-    let groups: HashSet<&str> = steps.iter().filter(|s| s.kind() == Kind::Group).map(|s| s.id.as_str()).collect();
-    for s in steps {
-        if let Some(r) = s.group_ref() {
-            if !groups.contains(r) {
-                return ferr(format!("{where_}: step {} refers to unknown group {}", s.id, repr(r)));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -794,13 +791,14 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
                         s.prompt = format!("{ctx}\n\n{}", s.prompt);
                     }
                 }
-                if !s.substeps.is_empty() {
-                    prepend_context(&mut s.substeps, ctx);
+                if !s.loop_steps.is_empty() {
+                    prepend_context(&mut s.loop_steps, ctx);
                 }
             }
         }
         prepend_context(&mut steps, ctx);
     }
+    expand_groups(&mut steps, &name)?;
     graph_checks(&steps, &name, agents)?;
     let description = sub(&raw.get("description").map(tstr).unwrap_or_default(), &values, &name)?;
     Ok(Flow { name, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
@@ -887,7 +885,7 @@ agent = "worker"
         let agents: HashSet<String> = ["worker".to_string()].into();
         let f = load(&p, &[], &builtins, Some(&agents)).unwrap();
         assert_eq!(f.steps[0].prompt, "Hello Ada in C:/m\n");
-        // context_file prepends to every agent step (and substeps) and is recorded in prompt_files
+        // context_file prepends to every agent step (and loop steps) and is recorded in prompt_files
         std::fs::write(d.join("prompts/ctx.md"), "Shared context for {{who}}.").unwrap();
         let p2 = d.join("f2.toml");
         std::fs::write(&p2, "flow = \"f2\"\ncontext_file = \"prompts/ctx.md\"\n[vars]\nwho = \"Ada\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nprompt = \"Do task.\"\n").unwrap();
@@ -899,12 +897,7 @@ agent = "worker"
 
     #[test]
     fn structural_rejections() {
-        let chk = "[steps.check]\ncommand = [\"c.py\"]\nmax_attempts = 1\n";
-        let grp = "flow = \"f\"\n[[steps]]\nid = \"ship\"\nafter = [\"m\"]\nkind = \"group\"\nEXTRA\n[[steps]]\nid = \"m\"\nagent = \"worker\"\ngroup = \"ship\"\n";
-        assert!(err_of(&grp.replace("EXTRA", chk), &[]).contains("cannot have a check or retry"));
-        assert!(err_of(&grp.replace("EXTRA", "[steps.retry]\nmax_attempts = 2"), &[]).contains("cannot have a check or retry"));
-        assert!(err_of(&grp.replace("EXTRA", "[steps.run]\ncommand = [\"x\"]"), &[]).contains("a group step (kind = \"group\") cannot have ['run']"));
-        let fe_loop = "flow = \"f\"\n[[steps]]\nid = \"loop\"\n[steps.check]\ncommand = [\"c.py\"]\n[[steps.substeps]]\nid = \"d\"\n[steps.substeps.for_each]\nflow = \"x\"\nitems = \"x.json\"\n";
+        let fe_loop = "flow = \"f\"\n[[steps]]\nid = \"loop\"\n[steps.check]\ncommand = [\"c.py\"]\n[[steps.loop]]\nid = \"d\"\n[steps.loop.for_each]\nflow = \"x\"\nitems = \"x.json\"\n";
         assert!(err_of(fe_loop, &[]).contains("for_each inside a check loop"));
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nitems = \"x\"\n", &[]).contains("for_each needs flow"));
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"Bad_Id\"\n", &[]).contains("step id missing or not lowercase-hyphen: 'Bad_Id'"));
@@ -914,8 +907,16 @@ agent = "worker"
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\nprompt = \"x\"\nprompt_file = \"y\"\n", &[]).contains("not both"));
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[steps.run]\ncommand = [\"x\"]\n", &[]).contains("run step must not set agent"));
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\nprompt = \"hi\"\n[steps.run]\ncommand = [\"x\"]\n", &[]).contains("run step must not set prompt"));
-        let cl = try_load("flow = \"f\"\n[[steps]]\nid = \"m\"\nagent = \"worker\"\ngroup = \"g\"\n[[steps]]\nid = \"g\"\nafter = [\"m\"]\nkind = \"group\"\n[[steps]]\nid = \"clean\"\nagent = \"worker\"\ncleanup = \"g\"\n", &[]).unwrap();
-        assert_eq!(cl.steps[2].after, vec!["g"]);
+        let g = "flow = \"f\"\n[[steps]]\nid = \"m1\"\nagent = \"worker\"\ngroup = \"g\"\n[[steps]]\nid = \"m2\"\nagent = \"worker\"\ngroup = \"g\"\n[[steps]]\nid = \"last\"\nagent = \"worker\"\nEXTRA\n";
+        for extra in ["after = [\"g\"]", "finally = \"g\"", "after = [\"m2\", \"g\"]"] {
+            let mut after = try_load(&g.replace("EXTRA", extra), &[]).unwrap().steps[2].after.clone();
+            after.sort();
+            assert_eq!(after, vec!["m1", "m2"], "{extra}");
+        }
+        assert!(err_of(&g.replace("EXTRA", "finally = \"nope\""), &[]).contains("step last refers to unknown group 'nope'"));
+        assert!(err_of(&g.replace("EXTRA", "after = [\"nope\"]"), &[]).contains("depends on unknown step 'nope'"));
+        assert!(err_of(&g.replace("EXTRA", "after = [\"g\"]\ngroup = \"g\""), &[]).contains("dependency cycle"));
+        assert!(err_of(&g.replace("\"last\"", "\"g\"").replace("EXTRA", ""), &[]).contains("'g' is both a step id and a group name"));
         let cnt = "flow = \"f\"\n[vars]\ncount = \"4\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nflow = \"i\"\nitems = \"x\"\nmax_items = 3\ncount = \"{{count}}\"\n";
         assert!(err_of(cnt, &[]).contains("for_each.count = 4 exceeds max_items = 3"));
         let ae = "flow = \"f\"\n[[steps]]\nid = \"d\"\n[steps.for_each]\nflow = \"i\"\nitems = \"x\"\nEXTRA\n";

@@ -83,12 +83,6 @@ pub fn int_list_repr(items: &[i64]) -> String {
     format!("[{}]", v.join(", "))
 }
 
-/// repr of a dict of str -> str: {'a': 'b'}
-pub fn dict_repr(items: &[(String, String)]) -> String {
-    let v: Vec<String> = items.iter().map(|(k, x)| format!("{}: {}", repr(k), repr(x))).collect();
-    format!("{{{}}}", v.join(", "))
-}
-
 /// Python float repr (shortest round-trip, Python's exponent rules).
 pub fn float_repr(f: f64) -> String {
     if f.is_nan() {

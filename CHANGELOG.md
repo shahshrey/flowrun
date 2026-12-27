@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Breaking changes to flow files. Runs started with 0.1.0 cannot be resumed.
+
+- `[[steps.substeps]]` is now `[[steps.loop]]`.
+- `cleanup` is now `finally`.
+- `retry.on_fail` is now `retry.on_exhausted`.
+- The `kind = "group"` step is gone. A group is the set of steps with the same `group` name, and `after` can name it.
+
 - Fixed: in a loop, a failed check's output was also sent to later steps, so an independent reviewer was told to "fix" the previous verdict. Only the loop's first steps get it now.
 
 ## 0.1.0

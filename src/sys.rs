@@ -340,12 +340,12 @@ pub fn std_handles_not_inheritable() {}
 // ------------------------------------------------------------------------- signal handling & setsid
 static SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// SIGINT / SIGTERM arrived: runs abort (cleanup steps still run).
+/// SIGINT / SIGTERM arrived: runs abort (finally steps still run).
 pub fn interrupted() -> bool {
     SIGNALS.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
-/// A second signal arrived: kill cleanup steps too.
+/// A second signal arrived: kill finally steps too.
 pub fn force_quit() -> bool {
     SIGNALS.load(std::sync::atomic::Ordering::SeqCst) > 1
 }

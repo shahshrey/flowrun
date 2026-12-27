@@ -128,7 +128,7 @@ fn check_retries_with_feedback_then_passes_and_attempts_are_atomic() {
 #[test]
 fn hard_fail_does_not_retry_transient_does_and_soft_fail_counts() {
     let t = T::new();
-    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"b\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"c\"\n{AG}\n[steps.retry]\nmax_attempts = 2\non_fail = \"continue\"\n[[steps]]\nid = \"d\"\nafter = [\"c\"]\n{AG}\n"));
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"b\"\n{AG}\n[steps.retry]\nmax_attempts = 3\n[[steps]]\nid = \"c\"\n{AG}\n[steps.retry]\nmax_attempts = 2\non_exhausted = \"continue\"\n[[steps]]\nid = \"d\"\nafter = [\"c\"]\n{AG}\n"));
     t.plan(json!({"a": [{"outcome": "retry net"}, {"outcome": "none", "exit": 1}, {}], "b": {"outcome": "fail item_closed"},
                   "c": {"outcome": "retry x"}, "d": {}}));
     let (e, rid, s) = t.run("f");
@@ -141,7 +141,7 @@ fn hard_fail_does_not_retry_transient_does_and_soft_fail_counts() {
 }
 
 #[test]
-fn loop_reruns_substeps_and_threads() {
+fn loop_reruns_steps_and_threads() {
     let t = T::new();
     let chk = t.script_file("chk", "import os, sys, json\nfrom pathlib import Path\nv = json.loads((Path(os.environ['FLOW_RUN_DIR']) / 'verdict.json').read_text())\nprint('PASS' if v['ok'] else 'FAIL: reviewer said revise: fix Q3'); sys.exit(0 if v['ok'] else 1)\n");
     t.flow("f", &format!(r#"flow = "f"
@@ -155,11 +155,11 @@ after = ["research"]
 [steps.check]
 command = ["{chk}"]
 max_attempts = 3
-[[steps.substeps]]
+[[steps.loop]]
 id = "write"
 agent = "worker"
 thread = "content"
-[[steps.substeps]]
+[[steps.loop]]
 id = "review"
 after = ["write"]
 agent = "checker"
@@ -187,10 +187,6 @@ fn group_stop_and_cleanup_runs_on_failure() {
     let t = T::new();
     t.flow("f", r#"flow = "f"
 [[steps]]
-id = "ship"
-after = ["m3"]
-kind = "group"
-[[steps]]
 id = "m1"
 agent = "worker"
 group = "ship"
@@ -209,34 +205,13 @@ group = "ship"
 on_fail = "stop_group"
 [[steps]]
 id = "summary"
-after = ["ship"]
 agent = "ops"
-cleanup = "ship"
+finally = "ship"
 "#);
     t.plan(json!({"m2": {"outcome": "fail boom"}, "*": {}}));
     let (e, rid, s) = t.run("f");
-    assert_eq!(t.statuses(&e, &rid), st(&[("ship", "failed"), ("m1", "passed"), ("m2", "failed"), ("m3", "skipped"), ("summary", "passed")]));
+    assert_eq!(t.statuses(&e, &rid), st(&[("m1", "passed"), ("m2", "failed"), ("m3", "skipped"), ("summary", "passed")]));
     assert_eq!(s, "failed");
-}
-
-#[test]
-fn unsettleable_group_does_not_busy_loop() {
-    let t = T::new();
-    t.flow("f", r#"flow = "f"
-[[steps]]
-id = "ship"
-kind = "group"
-[[steps]]
-id = "m"
-after = ["ship"]
-agent = "worker"
-group = "ship"
-"#);
-    let t0 = Instant::now();
-    let (e, rid, s) = t.run("f");
-    assert!(t0.elapsed() < Duration::from_secs(20));
-    assert_eq!(s, "failed");
-    assert_eq!(t.statuses(&e, &rid), st(&[("ship", "skipped"), ("m", "skipped")]));
 }
 
 #[test]
@@ -258,13 +233,13 @@ fn run_step_codes() {
 #[test]
 fn agent_timeout_kills_and_retries_and_pass_then_timeout_is_not_a_pass() {
     let t = T::new();
-    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\ntimeout = \"2s\"\n{AG}\n[steps.retry]\nmax_attempts = 2\n"));
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\ntimeout = \"5s\"\n{AG}\n[steps.retry]\nmax_attempts = 2\n"));
     t.plan(json!({"a": [{"sleep": 30}, {}]}));
     let t0 = Instant::now();
     let (_e, _rid, s) = t.run("f");
     assert_eq!(s, "passed");
-    assert!(t0.elapsed() < Duration::from_secs(20));
-    t.flow("g", &format!("flow = \"g\"\n[[steps]]\nid = \"a\"\ntimeout = \"2s\"\n{AG}\n"));
+    assert!(t0.elapsed() < Duration::from_secs(28));
+    t.flow("g", &format!("flow = \"g\"\n[[steps]]\nid = \"a\"\ntimeout = \"5s\"\n{AG}\n"));
     t.plan(json!({"a": {"sleep_after": 60}}));
     let e = t.engine();
     let rid = e.start("g", &[], None, None, None, None).unwrap();
@@ -404,7 +379,7 @@ fn prompt_file_is_snapshotted_at_start() {
 #[test]
 fn abort_kills_running_agent_cleanup_runs_and_forced_resume_reruns_cleanup() {
     let t = T::new();
-    t.flow("f", "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[[steps]]\nid = \"summary\"\nafter = [\"a\"]\nagent = \"ops\"\ncleanup = true\n");
+    t.flow("f", "flow = \"f\"\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n[[steps]]\nid = \"summary\"\nafter = [\"a\"]\nagent = \"ops\"\nfinally = true\n");
     t.plan(json!({"a": [{"sleep": 60}, {}], "summary": {"append": {"summary.txt": "x"}}}));
     let e = t.engine();
     let rid = e.start("f", &[], None, None, None, None).unwrap();

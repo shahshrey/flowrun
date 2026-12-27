@@ -260,7 +260,7 @@ class Show(Base):
             [steps.check]
             command = ["{chk}"]
             max_attempts = 2
-            [[steps.substeps]]
+            [[steps.loop]]
             id = "inner-write"
             {AGENT}
         """)
@@ -341,12 +341,10 @@ class Show(Base):
                 prompt = "uses {{{{nope}}}}"
                 {AGENT}
             """),
-            "group-with-run": ("group", f"""
+            "removed-group-step": ("kind", """
                 [[steps]]
-                id = "body"
+                id = "g"
                 kind = "group"
-                [steps.run]
-                command = ["{noop}"]
             """),
             "for-each-without-flow": ("flow", """
                 [[steps]]
@@ -359,16 +357,16 @@ class Show(Base):
                 id = "loop"
                 [steps.check]
                 command = ["{chk}"]
-            [[steps.substeps]]
+            [[steps.loop]]
                 id = "d"
-                [steps.substeps.for_each]
+                [steps.loop.for_each]
                 flow = "x"
                 items = "x.json"
             """),
             "loop-without-check": ("check", f"""
                 [[steps]]
                 id = "loop"
-                [[steps.substeps]]
+                [[steps.loop]]
                 id = "c"
                 {AGENT}
             """),
@@ -787,7 +785,7 @@ class Checks(Base):
             {AGENT}
             [steps.retry]
             max_attempts = 2
-            on_fail = "continue"
+            on_exhausted = "continue"
             [[steps]]
             id = "b"
             after = ["a"]
@@ -814,13 +812,13 @@ class Loops(Base):
             [steps.check]
             command = ["{chk}"]
             max_attempts = {max_attempts}
-            [[steps.substeps]]
+            [[steps.loop]]
             id = "write"
             {AGENT}
-            [[steps.substeps]]
+            [[steps.loop]]
             id = "count"
             after = ["write"]
-            [steps.substeps.run]
+            [steps.loop.run]
             command = ["{app}"]
         """)
 
@@ -867,10 +865,6 @@ class Groups(Base):
         self.flow("sc", f"""
             flow = "sc"
             [[steps]]
-            id = "s"
-            after = ["second"]
-            kind = "group"
-            [[steps]]
             id = "first"
             agent = "worker"
             group = "s"
@@ -882,8 +876,7 @@ class Groups(Base):
             group = "s"
             [[steps]]
             id = "report"
-            after = ["s"]
-            cleanup = "s"
+            finally = "s"
             [steps.run]
             command = ["{mark}"]
         """)
@@ -892,7 +885,7 @@ class Groups(Base):
         self.group_flow()
         self.start("sc", "r")
         by = self.final("r")["by"]
-        self.assertEqual({k: v["status"] for k, v in by.items()}, dict.fromkeys(["s", "first", "second", "report"], "passed"))
+        self.assertEqual({k: v["status"] for k, v in by.items()}, dict.fromkeys(["first", "second", "report"], "passed"))
         self.assertEqual((self.runs / "r" / "cleanup.txt").read_text().split(), ["ran"])
 
     def test_stop_group_skips_members_and_cleanup_still_runs(self):
@@ -902,7 +895,6 @@ class Groups(Base):
         by = self.final("r")["by"]
         self.assertEqual(by["first"]["status"], "failed")
         self.assertEqual(by["second"]["status"], "skipped")
-        self.assertEqual(by["s"]["status"], "failed")
         self.assertEqual(by["report"]["status"], "passed")
         self.assertEqual(self.calls("second"), [])
         self.assertEqual((self.runs / "r" / "cleanup.txt").read_text().split(), ["ran"])
@@ -912,10 +904,6 @@ class Groups(Base):
         # first's failure: it must be skipped, not run.
         self.flow("sc", """
             flow = "sc"
-            [[steps]]
-            id = "s"
-            after = ["first", "other"]
-            kind = "group"
             [[steps]]
             id = "gate"
             agent = "worker"
@@ -933,8 +921,7 @@ class Groups(Base):
         self.plan({"first": {"outcome": "fail bad"}, "gate": {"sleep": 2}})
         self.start("sc", "r", expect=1)
         by = self.final("r")["by"]
-        self.assertEqual((by["other"]["status"], by["s"]["status"], by["gate"]["status"]),
-                         ("skipped", "failed", "passed"))
+        self.assertEqual((by["other"]["status"], by["gate"]["status"]), ("skipped", "passed"))
         self.assertEqual(self.calls("other"), [])
 
 
@@ -1098,7 +1085,7 @@ class AbortResume(Base):
                     [[steps]]
                     id = "clean"
                     after = ["a"]
-                    cleanup = true
+                    finally = true
                     [steps.run]
                     command = ["sh", "-c", "sleep 0.5; echo ran >> $RUN_DIR/clean.txt"]
                 """)
@@ -1143,7 +1130,7 @@ class AbortResume(Base):
             [[steps]]
             id = "cleanup"
             after = ["after"]
-            cleanup = true
+            finally = true
             [steps.run]
             command = ["{mark}"]
         """)

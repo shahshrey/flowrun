@@ -284,10 +284,8 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
     let ordered = flow::topo(steps, "show").unwrap_or_else(|_| steps.iter().collect());
     for s in ordered {
         let mut bits: Vec<String> = vec![];
-        match s.kind() {
-            flow::Kind::Loop => bits.push("loop".into()),
-            flow::Kind::Group => bits.push("group".into()),
-            _ => {}
+        if s.kind() == flow::Kind::Loop {
+            bits.push("loop".into());
         }
         if let Some(a) = s.agent() {
             bits.push(format!("agent={a}"));
@@ -305,21 +303,21 @@ fn print_graph(steps: &[flow::Step], indent: &str) {
             bits.push(format!("check={} (x{})", short_cmd(&c.command), c.max_attempts));
         }
         if let Some(r) = &s.retry {
-            bits.push(format!("retry=x{} ({})", r.max_attempts, r.on_fail));
+            bits.push(format!("retry=x{} ({})", r.max_attempts, r.on_exhausted));
         }
         if let Some(g) = &s.group {
             let extra = if s.on_fail.as_deref() == Some("stop_group") { "/stop_group" } else { "" };
             bits.push(format!("group={g}{extra}"));
         }
-        if let Some(cl) = &s.cleanup_group {
-            bits.push(format!("cleanup={cl}"));
-        } else if s.cleanup {
-            bits.push("cleanup".into());
+        if let Some(cl) = &s.finally_group {
+            bits.push(format!("finally={cl}"));
+        } else if s.finally {
+            bits.push("finally".into());
         }
         let after = if s.after.is_empty() { String::new() } else { format!("  <- after: {}", s.after.join(", ")) };
         out(&format!("{indent}{}: {}{after}", s.id, bits.join(" ")));
-        if !s.substeps.is_empty() {
-            print_graph(&s.substeps, &format!("{indent}    "));
+        if !s.loop_steps.is_empty() {
+            print_graph(&s.loop_steps, &format!("{indent}    "));
         }
     }
 }

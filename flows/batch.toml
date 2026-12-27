@@ -39,19 +39,11 @@ max_items = 5
 parallel = 2
 on_item_fail = "continue"   # one failed note soft-fails the batch; "stop" skips the rest
 
-# Group barrier: settles once all `group = "notes"` members finish.
-[[steps]]
-id = "notes"
-title = "Notes group"
-after = ["write-notes"]
-kind = "group"
-
-# Cleanup: runs after the `notes` group settles, pass or fail (and even after an abort).
+# `finally`: runs after every step of the `notes` group, pass or fail (and even after an abort).
 [[steps]]
 id = "summary"
 title = "Summarize the batch"
-after = ["notes"]
-cleanup = "notes"
+finally = "notes"
 
 [steps.run]
 command = ["scripts/summarize.py", "{{run_dir}}/notes", "{{run_dir}}/summary.md"]
@@ -59,4 +51,4 @@ timeout = "1m"
 
 [steps.retry]
 max_attempts = 2
-on_fail = "continue"   # a failed summary never fails the flow
+on_exhausted = "continue"   # a failed summary never fails the flow

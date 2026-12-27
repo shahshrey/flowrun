@@ -8,7 +8,7 @@ use crate::agents::{self as ag, pystrip, AgentSpec};
 use crate::err::{Error, R};
 use crate::flow::{self as fl, Flow, Kind, Step};
 use crate::lock::FileLock;
-use crate::pyfmt::{self, dict_repr, dumps_indent1, head, list_repr, posix, pstr, repr, tail, unique};
+use crate::pyfmt::{self, dumps_indent1, head, list_repr, posix, pstr, repr, tail, unique};
 use crate::sha256;
 use crate::state::{is_done, is_ok, State, F};
 use serde_json::{json, Map, Value as J};
@@ -490,7 +490,7 @@ impl Engine {
                     st.update_step(&r, p, &[F::Status("pending"), F::Reason(String::new()), F::Finished(None)])?;
                 }
                 if !rows.is_empty() {
-                    let cleanups = self.cleanup_paths(&r)?;
+                    let finallys = self.finally_paths(&r)?;
                     for row in st.q("select path from steps where run = ? and status = 'skipped'", &[r.as_str().into()])? {
                         let p = row[0].s();
                         let pre = format!("{p}/");
@@ -504,7 +504,7 @@ impl Engine {
                     for row in st.q("select path, status from steps where run = ?", &[r.as_str().into()])? {
                         let (p, status) = (row[0].s(), row[1].s());
                         let parent = p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
-                        if cleanups.contains(&p) && !seen.contains(&p) && is_done(&status) && (parent.is_empty() || seen.contains(&parent)) {
+                        if finallys.contains(&p) && !seen.contains(&p) && is_done(&status) && (parent.is_empty() || seen.contains(&parent)) {
                             st.update_step(&r, &p, &[F::Status("pending"), F::Reason(String::new()), F::Finished(None), F::Started(None),
                                                     F::Attempts(0), F::CheckAttempts(0), F::Outcome(""), F::FailureClass(String::new()),
                                                     F::Feedback(String::new()), F::Phase("")])?;
@@ -523,15 +523,15 @@ impl Engine {
         Ok(n)
     }
 
-    fn cleanup_paths(&self, rid: &str) -> R<HashSet<String>> {
+    fn finally_paths(&self, rid: &str) -> R<HashSet<String>> {
         let mut out = HashSet::new();
         let f = self.snapshot_flow(rid)?;
         fn walk(steps: &[Step], prefix: &str, out: &mut HashSet<String>) {
             for s in steps {
-                if s.is_cleanup() {
+                if s.is_finally() {
                     out.insert(format!("{prefix}{}", s.id));
                 }
-                walk(&s.substeps, &format!("{prefix}{}/", s.id), out);
+                walk(&s.loop_steps, &format!("{prefix}{}/", s.id), out);
             }
         }
         walk(&f.steps, "", &mut out);
@@ -650,20 +650,13 @@ impl Engine {
                     }
                     let bad: Vec<String> = s.after.iter().zip(&needs).filter(|(_, x)| !is_ok(x)).map(|(n, _)| n.clone()).collect();
                     let path = format!("{prefix}{}", s.id);
-                    if s.kind() == Kind::Group {
-                        if let Some(x) = self.settle_group(rid, prefix, s, steps, &bad, &stat, aborting)? {
-                            stat.insert(s.id.clone(), x);
-                            progressed = true;
-                        }
-                        continue;
-                    }
-                    if aborting && !s.is_cleanup() {
+                    if aborting && !s.is_finally() {
                         self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())])?;
                         stat.insert(s.id.clone(), "skipped".into());
                         progressed = true;
                         continue;
                     }
-                    if !bad.is_empty() && !s.is_cleanup() {
+                    if !bad.is_empty() && !s.is_finally() {
                         self.finish(rid, &path, "skipped", &[F::Reason(format!("after failed: {}", list_repr(&bad)))])?;
                         stat.insert(s.id.clone(), "skipped".into());
                         progressed = true;
@@ -767,36 +760,6 @@ impl Engine {
             .any(|m| stat.get(&m.id).map(|x| x.as_str()) == Some("failed") && m.on_fail.as_deref() == Some("stop_group"))
     }
 
-    /// Finish the group body once its dependencies and members are done. Some(status) when it settled.
-    fn settle_group(&self, rid: &str, prefix: &str, body: &Step, steps: &[Step], bad_needs: &[String],
-                    stat: &HashMap<String, String>, aborting: bool) -> R<Option<String>> {
-        let members = self.group_members(&body.id, steps);
-        let stats: Vec<(String, String)> = members.iter().map(|m| (m.id.clone(), stat.get(&m.id).cloned().unwrap_or_default())).collect();
-        if stats.iter().any(|(_, x)| !is_done(x)) {
-            return Ok(None);
-        }
-        let path = format!("{prefix}{}", body.id);
-        if aborting {
-            self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())])?;
-            return Ok(Some("skipped".into()));
-        }
-        let bad: Vec<(String, String)> = stats.into_iter().filter(|(_, x)| !is_ok(x)).collect();
-        if !bad_needs.is_empty() {
-            let mut r = format!("group dependencies not passed: {}", list_repr(bad_needs));
-            if !bad.is_empty() {
-                r.push_str(&format!("; members: {}", dict_repr(&bad)));
-            }
-            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(r)])?;
-            Ok(Some("failed".into()))
-        } else if !bad.is_empty() {
-            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(format!("group members not passed: {}", dict_repr(&bad)))])?;
-            Ok(Some("failed".into()))
-        } else {
-            self.finish(rid, &path, "passed", &[])?;
-            Ok(Some("passed".into()))
-        }
-    }
-
     fn finish(&self, rid: &str, path: &str, status: &str, kw: &[F]) -> R<()> {
         let st = self.st();
         let mut all = vec![F::StatusS(status.to_string()), F::Finished(Some(now()))];
@@ -821,8 +784,8 @@ impl Engine {
     }
 
     fn abort_probe<'a>(&'a self, rid: &'a str, s: &Step) -> Option<impl Fn() -> bool + 'a> {
-        if s.is_cleanup() {
-            return None; // required cleanup runs on
+        if s.is_finally() {
+            return None; // finally steps run on after an abort
         }
         Some(move || self.st().abort_requested(rid).unwrap_or(false))
     }
@@ -851,7 +814,7 @@ impl Engine {
         let mut attempts_done = row.attempts;
         let mut checks_done = row.check_attempts;
         let max_att = Self::attempts(s);
-        let soft = s.retry.as_ref().is_some_and(|r| r.on_fail == "continue");
+        let soft = s.retry.as_ref().is_some_and(|r| r.on_exhausted == "continue");
         let (mut last_reason, mut last_class) = (row.reason.clone(), row.failure_class.clone());
         let probe = self.abort_probe(rid, s);
         let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);
@@ -1119,7 +1082,7 @@ impl Engine {
                 } else {
                     st.event_j(rid, Some(&path), "loop_pass_resumed", &json!({"n": n}))?;
                 }
-                let (status, reason) = self.run_steps(rid, run_dir, &s.substeps, &sub, &feedback)?;
+                let (status, reason) = self.run_steps(rid, run_dir, &s.loop_steps, &sub, &feedback)?;
                 if status == "aborted" || (status != "passed" && aborted()) {
                     return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
                 }
@@ -1451,7 +1414,7 @@ impl Engine {
     /// Item run ids are <base>.<n>: <rid> with one for_each in the flow, else namespaced by path.
     fn for_each_id_base(&self, rid: &str, path: &str) -> R<String> {
         fn count(steps: &[Step]) -> usize {
-            steps.iter().map(|s| s.for_each.is_some() as usize + count(&s.substeps)).sum()
+            steps.iter().map(|s| s.for_each.is_some() as usize + count(&s.loop_steps)).sum()
         }
         let n = count(&self.snapshot_flow(rid)?.steps);
         Ok(if n <= 1 { rid.to_string() } else { format!("{rid}.{}", path.replace('/', ".")) })
