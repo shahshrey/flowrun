@@ -172,7 +172,7 @@ Environment variables:
   `provider` in `flowrun.toml` >
   `agents.toml` (`[agents.<name>]` / `[default]`) > `claude`. When switching providers, `model` and
   `effort` come from `[providers.<provider>]` so another provider's model name does not leak.
-  `context` stays. A resumed run keeps the provider that it was started with; only a new `--provider` changes it.
+  `context` stays. On resume, a new `--provider` wins, then the `--provider` or `FLOW_PROVIDER` that the run started with.
 - `FLOW_DB_SYNC=normal`: opt-in faster state commits (WAL; survives process crashes).
 - `FLOW_PYTHON`: Python interpreter handed to steps as `$PY` and `{{py}}` (defaults to first
   `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).

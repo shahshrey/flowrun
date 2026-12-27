@@ -1132,7 +1132,6 @@ impl Engine {
         };
         let st = self.st();
         let grp = s.thread().unwrap_or("").to_string();
-        let logs = run_dir.join("logs");
         let safe = pyfmt::safe_name(path);
         let outcome_file = run_dir.join("outcomes").join(format!("{safe}.{n}.{}.json", (now() * 1000.0) as i64));
         std::fs::create_dir_all(outcome_file.parent().unwrap())?;
@@ -1159,33 +1158,20 @@ impl Engine {
         let task = if s.outputs.is_empty() { task } else { format!("{}{}", pystrip(&task), outputs_request(&s.outputs)) };
         let mut res: Option<ag::AgentResult> = None;
         for fresh_retry in [false, true] {
-            let outputs = clear_outputs(run_dir, path)?;
+            clear_outputs(run_dir, path)?;
             let prompt = ag::build_prompt(spec, &s.title, &task, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
-            let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(&outcome_file)), ("FLOW_OUTPUTS", posix(pstr(&outputs)))]);
-            let workdir = run_dir.join("work");
-            let _ = std::fs::create_dir(&workdir);
-            {
-                let _gslot = self.global_sem.as_ref().map(|g| g.acquire());
-                let _slot = self.sems[&spec.name].acquire();
-                if abort.is_some_and(|f| f()) {
-                    st.event(rid, Some(path), "not_started", "run aborted while waiting for an agent slot")?;
-                    return Ok(fail("transient", "not started: run aborted"));
-                }
-                let model = if spec.model.is_empty() { String::new() } else { format!(" {}", spec.model) };
-                self.say(&format!("{rid} {path}: agent {} ({}{model}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
-                res = Some(ag::run_agent(spec, &prompt, sid.as_deref(), &env, &workdir, &unique(&logs.join(format!("{safe}.{n}.log"))),
-                                         abort, Some(timeout))?);
-            }
-            let r = res.as_ref().unwrap();
-            st.event_j(rid, Some(path), "agent_exit",
-                       &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "effort": spec.effort, "context": spec.context, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
+            let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, &prompt, sid.as_deref(), &outcome_file, timeout, abort)? else {
+                return Ok(fail("transient", "not started: run aborted"));
+            };
             if !grp.is_empty() && r.rc == 0 {
                 if let Some(id) = r.session_id.as_deref().filter(|x| !x.is_empty()) {
                     st.save_session(rid, &spec.name, &grp, &spec.provider, id)?;
                 }
             }
+            let failed = r.rc != 0 && !r.timed_out;
+            res = Some(r);
             if let Some(old) = sid.clone() {
-                if r.rc != 0 && !r.timed_out && !abort.is_some_and(|f| f()) && !outcome_file.exists() && !fresh_retry {
+                if failed && !abort.is_some_and(|f| f()) && !outcome_file.exists() && !fresh_retry {
                     // A resumed session can be gone: start a fresh one once (never after a timeout or an abort).
                     st.drop_session(rid, &spec.name, &grp)?;
                     st.event_j(rid, Some(path), "session_reset", &json!({"old": old}))?;
@@ -1195,7 +1181,15 @@ impl Engine {
             }
             break;
         }
-        let Some(res) = res else { return Ok(fail("transient", "agent did not start")) };
+        let Some(mut res) = res else { return Ok(fail("transient", "agent did not start")) };
+        if let (0, false, false, Some(id)) = (res.rc, res.timed_out, outcome_file.exists(), res.session_id.clone()) {
+            st.event(rid, Some(path), "reminder", "the agent ended without recording a result")?;
+            if let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, ag::REMINDER, Some(&id), &outcome_file, timeout, abort)? {
+                if outcome_file.exists() {
+                    res = r;
+                }
+            }
+        }
         if outcome_file.exists() {
             let d: J = match std::fs::read(&outcome_file).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| serde_json::from_str(&t).ok()) {
                 Some(d) => d,
@@ -1224,6 +1218,31 @@ impl Engine {
             return Ok(pass());
         }
         Ok(fail("transient", format!("agent exited {} without recording an outcome: {}", res.rc, tail(&res.summary, 300))))
+    }
+
+    /// One call of the agent's CLI. None: the run was aborted before it could start.
+    #[allow(clippy::too_many_arguments)]
+    fn agent_turn(&self, rid: &str, run_dir: &Path, spec: &AgentSpec, path: &str, n: i64, prompt: &str, sid: Option<&str>, outcome_file: &Path,
+                  timeout: f64, abort: Option<&dyn Fn() -> bool>) -> R<Option<ag::AgentResult>> {
+        let st = self.st();
+        let env = self.env(run_dir, rid, path, &[("FLOW_OUTCOME", pstr(outcome_file)), ("FLOW_OUTPUTS", posix(pstr(&outputs_file(run_dir, path))))]);
+        let workdir = run_dir.join("work");
+        let _ = std::fs::create_dir(&workdir);
+        let log = unique(&run_dir.join("logs").join(format!("{}.{n}.log", pyfmt::safe_name(path))));
+        let r = {
+            let _gslot = self.global_sem.as_ref().map(|g| g.acquire());
+            let _slot = self.sems[&spec.name].acquire();
+            if abort.is_some_and(|f| f()) {
+                st.event(rid, Some(path), "not_started", "run aborted while waiting for an agent slot")?;
+                return Ok(None);
+            }
+            let model = if spec.model.is_empty() { String::new() } else { format!(" {}", spec.model) };
+            self.say(&format!("{rid} {path}: agent {} ({}{model}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
+            ag::run_agent(spec, prompt, sid, &env, &workdir, &log, abort, Some(timeout))?
+        };
+        st.event_j(rid, Some(path), "agent_exit",
+                   &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "effort": spec.effort, "context": spec.context, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
+        Ok(Some(r))
     }
 
     /// Shared command resolution for `[steps.run]` and `[steps.check]`:

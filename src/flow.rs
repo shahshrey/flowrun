@@ -300,8 +300,9 @@ pub fn render_parts(text: &str, literal: &mut dyn FnMut(&str) -> R<String>, valu
     while let Some(i) = rest.find("{{") {
         let inner = &rest[i + 2..];
         if !inner.trim_start().starts_with("steps.") {
-            out.push_str(&literal(&rest[..i + 1])?);
-            rest = &rest[i + 1..];
+            let n = if inner.starts_with('{') { 1 } else { 2 }; // {{{steps.a.x}}} holds a reference
+            out.push_str(&literal(&rest[..i + n])?);
+            rest = &rest[i + n..];
             continue;
         }
         let Some(end) = inner.find("}}") else {
@@ -950,13 +951,14 @@ fn expand_groups(steps: &mut [Step], where_: &str) -> R<()> {
         }
         expand_groups(&mut s.loop_steps, &format!("{where_}/{}", s.id))?;
     }
-    for id in &plain {
-        let mut behind: HashSet<String> = plain.iter().cloned().collect();
-        while let Some(s) = steps.iter().find(|s| !behind.contains(&s.id) && s.after.iter().any(|a| a == id || (behind.contains(a) && !plain.contains(a)))) {
-            behind.insert(s.id.clone());
-        }
-        let before = steps.iter().map(|s| s.id.clone()).filter(|x| !behind.contains(x)).collect();
-        steps.iter_mut().find(|s| s.id == *id).unwrap().after = before;
+    // everything that waits for a plain finally step comes after all of them
+    let mut behind = plain.clone();
+    while let Some(s) = steps.iter().find(|s| !behind.contains(&s.id) && s.after.iter().any(|a| behind.contains(a))) {
+        behind.push(s.id.clone());
+    }
+    let before: Vec<String> = steps.iter().map(|s| s.id.clone()).filter(|x| !behind.contains(x)).collect();
+    for s in steps.iter_mut().filter(|s| plain.contains(&s.id)) {
+        s.after = before.clone();
     }
     Ok(())
 }

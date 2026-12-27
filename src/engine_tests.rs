@@ -291,6 +291,9 @@ fn plain_finally_waits_for_every_other_step() {
     t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"after-z\"\nafter = [\"z\"]\n{AG}\n[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n[[steps]]\nid = \"g-end\"\n{AG}\nfinally = \"g\"\n[[steps]]\nid = \"a\"\n{AG}\ngroup = \"g\"\n"));
     assert_eq!(t.run("f").2, "passed");
     assert_eq!(t.steps_called(), ["a", "g-end", "z", "after-z"]);
+    let t = T::new();
+    t.flow("f", &["z1", "z2"].iter().map(|z| format!("[[steps]]\nid = \"{z}\"\n{AG}\nfinally = true\n[[steps]]\nid = \"after-{z}\"\nafter = [\"{z}\"]\n{AG}\n")).fold("flow = \"f\"\n".to_string(), |a, b| a + &b));
+    assert_eq!(t.run("f").2, "passed", "two finally steps with a step after each");
 }
 
 #[test]
@@ -299,7 +302,15 @@ fn a_forgotten_outcome_is_left_to_the_check() {
     t.flow("f", &REVIEWED.replace("CMD", ""));
     t.plan(json!({"a": {"outcome": "none"}, "a.check": {}}));
     assert_eq!(t.run("f").2, "passed");
-    assert_eq!(t.steps_called(), ["a", "a.check"]);
+    assert_eq!(t.steps_called(), ["a", "a", "a.check"], "asked once, then the check decides");
+    // the reminder is enough: same conversation, same attempt
+    let t = T::new();
+    t.flow("f", &format!("flow = \"f\"\n[[steps]]\nid = \"a\"\n{AG}\n"));
+    t.plan(json!({"a": [{"outcome": "none"}, {}]}));
+    let (e, rid, s) = t.run("f");
+    let c = t.calls();
+    assert_eq!((s.as_str(), c.len(), &c[1]["resume"]), ("passed", 2, &json!(true)));
+    assert_eq!((&c[0]["session"], e.state().unwrap().step(&rid, "a").unwrap().attempts), (&c[1]["session"], 1));
 }
 
 #[test]

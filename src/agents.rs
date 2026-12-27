@@ -325,8 +325,18 @@ pub fn parse_decision(stdout: &str, choices: &[String]) -> Result<(J, f64), Stri
 
 /// Codex and Copilot run commands in PowerShell on Windows, where the bash forms above fail.
 const POWERSHELL: &str = "- If your shell is PowerShell, not bash: every $NAME here and in the step is $env:NAME, for example
-  \"$env:RUN_DIR/out.txt\". Record the result with: & $env:FLOWRUN done pass
-  Check that the command worked: it prints `done recorded`.
+  \"$env:RUN_DIR/out.txt\". A program in a variable needs & in front:
+    & $env:PY -X utf8 -I <script>
+    & $env:FLOWRUN done pass      (the same for done retry and done fail)
+  Check that the last command worked: it prints `done recorded`.
+";
+
+/// Sent once, in the same conversation, to an agent that ended without recording a result.
+pub const REMINDER: &str = "You ended without recording a result, so the step does not count yet. If work is missing, finish it now.
+Then run this as your last action, in its own command (bash first, PowerShell second):
+    \"$FLOWRUN\" done pass
+    & $env:FLOWRUN done pass
+Use `done retry <reason>` or `done fail <reason>` instead if the step did not succeed.
 ";
 
 /// Python str.strip() (whitespace).
