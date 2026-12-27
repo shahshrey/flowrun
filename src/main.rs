@@ -339,7 +339,7 @@ fn cmd_init(dir: Option<&str>) -> Result<i32, Error> {
     };
     let files: &[(&str, &str)] = &[
         ("flowrun.toml", "# flowrun project config\nflows_dir = \"flows\"\nagents_dir = \"agents\"\nruns_root = \"flow-runs\"\n"),
-        ("agents/agents.toml", "[default]\nprovider = \"claude\"\nmax_parallel = 2\ntimeout_s = 1800\n\n[providers.claude]\nmodel = \"claude-sonnet-4-5\"\neffort = \"medium\"\n\n[providers.codex]\n# model = \"gpt-5.4\"\n# effort = \"high\"\n\n[providers.copilot]\n# model = \"gemini-4-neon\"\n# effort = \"high\"\n\n[agents.writer]\nmax_parallel = 2\n"),
+        ("agents/agents.toml", "[default]\nprovider = \"claude\"\nmax_parallel = 2\ntimeout_s = 1800\n\n# Without a model, each CLI uses its own default. To pin one:\n# [providers.claude]\n# model = \"<model id>\"\n# effort = \"high\"\n\n[agents.writer]\nmax_parallel = 2\n"),
         ("agents/writer.md", "# Writer\n\nYou write clear, concise plain-language text and follow the step prompt exactly.\n"),
         ("flows/hello.toml", "flow = \"hello\"\ndescription = \"Write a short greeting for {{name}}\"\n\n[vars]\nname = \"world\"\n\n[[steps]]\nid = \"write-greeting\"\ntitle = \"Write a greeting for {{name}}\"\nagent = \"writer\"\nprompt = \"\"\"\nWrite a two-sentence greeting for {{name}} to $RUN_DIR/work/hello.md.\n\"\"\"\n"),
     ];

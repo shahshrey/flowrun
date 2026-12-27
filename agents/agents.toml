@@ -13,9 +13,10 @@ provider = "claude"
 max_parallel = 2
 timeout_s = 1800
 
+# Without a model, each CLI uses its own default.
 [providers.claude]
-model = "claude-sonnet-4-5"
-effort = "medium"
+# model = "<model id>"
+# effort = "medium"
 # Extra CLI args for every claude agent. Deny rules hold even under --dangerously-skip-permissions.
 # Example: keep agents off one domain, both via WebFetch and direct HTTP clients in Bash:
 # args = ["--disallowedTools",
@@ -24,12 +25,12 @@ effort = "medium"
 
 [providers.codex]
 # Switch with --provider codex, FLOW_PROVIDER=codex, or provider = "codex" in flowrun.toml.
-# model = "gpt-5.4"
+# model = "<model id>"
 # effort = "high"
 
 [providers.copilot]
 # Switch with --provider copilot, FLOW_PROVIDER=copilot, or provider = "copilot" in flowrun.toml.
-# model = "gemini-4-neon"
+# model = "<model id>"
 # effort = "high"
 # args = ["--deny-url=example.com", "--deny-url=https://*.example.com"]
 
