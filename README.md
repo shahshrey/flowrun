@@ -113,7 +113,7 @@ max_attempts = 3
 ```
 
 Key step fields:
-- Top-level: `flow`, `description`, `context_file = "prompts/context.md"` (optional shared context prepended to every agent step and snapshotted into `prompts.json`)
+- Top-level: `flow`, `description`, `[limits]` (see below), `context_file = "prompts/context.md"` (optional shared context prepended to every agent step and snapshotted into `prompts.json`)
 - `id`, `title`, `after = ["step-id"]`, `timeout = "10m"`
 - Agent step: `agent = "writer"`, `thread = "name"` (optional shared serialized conversation), `prompt = "..."` or `prompt_file = "prompts/write.md"`
 - CLI and model: `provider = "codex"`, `model = "<model id>"`, `effort = "high"` and `context = "long"` on an agent step, or in `[steps.check]` for its reviewer. Each is optional; what you leave out comes from `agents.toml`. Steps that share a `thread` must use the same provider
@@ -135,6 +135,39 @@ Key step fields:
 - Batch: `[steps.for_each]` with `flow`, `items`, `items_key`, `item_vars`, `max_items`, `parallel`, `on_item_fail = "continue" | "stop"`, `count`, `verify`, `allow_empty`
 - Group: `group = "notes"` on each member; `after = ["notes"]` waits for all of them. `on_fail = "stop_group"` on a member skips the rest of the group when it fails
 - Finally: `finally = true` runs the step at the end, even after a failure or an abort. To run it earlier, use `finally = "<group>"` (after that group) or add `after`; a plain `finally` step also waits for those. Loops and batches cannot be `finally` steps
+
+### Limits for a whole run
+
+```toml
+[limits]
+time = "2h"        # same format as a step's timeout
+cost_usd = 5.0
+```
+
+Both are optional. They cover everything the run does: all steps, retries, loops, reviewers, reminders and
+the runs of a `for_each`. A flow that runs as an item can have its own `[limits]` too: they stop only that
+item, which then counts as failed.
+
+When a limit is reached, nothing new starts and running agents and commands are stopped, as with an abort.
+`finally` steps still run, and limits do not stop them. The run ends as `failed`, and the reason names the
+limit and the used amount. A run that has nothing left to do can still pass.
+
+- `time` is the time that flowrun works on the run. Time between a stop and a resume does not count.
+  Parallel steps do not add up. After a crash, up to about a second can be missing.
+- `cost_usd` is the sum of the costs that the agent calls report. **Only Claude reports a cost.** Codex,
+  Copilot, your own commands and decision models do not, so this limit does not see them. `show`, `start`
+  and `status` warn about it, and `status` counts the agent calls without a known cost. Set `time` for such flows.
+- A cost is known only when a call ends, so running calls can pass the limit. A Claude call that is stopped,
+  times out or is cut off by a crash reports nothing and is not counted. For a limit on each Claude
+  call, set `max_budget_usd` in `agents.toml`.
+- When a call continues a conversation, Claude reports the total of the conversation, and flowrun counts
+  only the increase. Claude Code before 2.1.277 reports each call alone; there, later calls of a `thread`
+  can be counted too low.
+- `flowrun resume` refuses a run that ended on its limit (exit code 3). `flowrun resume <run id> --force`
+  goes on with the skipped steps and lets the run use its limits once more, on top of what it used.
+  Items that failed on their own limit stay failed.
+
+`flowrun status` shows the used time and cost next to the limits.
 
 ### Decision models
 
@@ -223,7 +256,7 @@ It writes `{"outcome": ...}` JSON to `$FLOW_OUTCOME` and needs no Python.
 | `flow.rs` | Strict TOML flow loader, validation, placeholder expansion, topological sort |
 | `state.rs` | SQLite schema, step/run state, events, session store |
 | `agents.rs` | Providers (`claude`, `codex`, `copilot`, `command`), prompt builder, process containment |
-| `engine.rs` | Scheduler, attempts, checks, loops, groups, `for_each`, abort, resume |
+| `engine.rs` | Scheduler, attempts, checks, loops, groups, `for_each`, abort, limits, resume |
 | `homecfg.rs` | Optional `flowrun.toml` per-home config |
 | `lock.rs` | Exclusive run lock (`LockFileEx` / `flock`) |
 | `sqlite.rs` | The OS SQLite library, loaded at runtime via FFI |

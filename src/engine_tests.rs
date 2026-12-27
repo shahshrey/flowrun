@@ -45,8 +45,27 @@ impl T {
         c.runs_root = self.runs.clone();
         c.command_override = Some(vec![find_python(), "-X".into(), "utf8".into(), "-I".into(), fake()]);
         c.extra_env = vec![("FAKE_SCRIPT".into(), pstr(&self.script)), ("FAKE_LOG".into(), pstr(&self.log))];
+        let bin = self.tmp.join("bin"); // see fake_claude
+        if bin.exists() {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            c.extra_env.push(("PATH".into(), format!("{}{sep}{}", pstr(&bin), std::env::var("PATH").unwrap())));
+        }
         c.log = false;
         Engine::new(c).unwrap()
+    }
+
+    /// Every agent uses the `claude` provider, and `claude` on PATH is the fake agent: it reports a cost.
+    fn fake_claude(&self) {
+        let bin = self.tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        if cfg!(windows) {
+            std::fs::write(bin.join("claude.cmd"), format!("@\"{}\" -X utf8 -I \"{}\" %*\r\n", find_python(), fake())).unwrap();
+        } else {
+            let p = bin.join("claude");
+            std::fs::write(&p, format!("#!/bin/sh\nexec \"{}\" -X utf8 -I \"{}\" \"$@\"\n", find_python(), fake())).unwrap();
+            assert!(std::process::Command::new("chmod").arg("+x").arg(&p).status().unwrap().success());
+        }
+        std::fs::write(self.tmp.join("agents").join("agents.toml"), AGENTS_TOML.replace("\"command\"", "\"claude\"")).unwrap();
     }
 
     fn flow(&self, name: &str, text: &str) {
@@ -659,4 +678,243 @@ fn step_env_has_flowrun_exe() {
         assert!(!v.contains('\\'), "forward slashes: {v}");
         assert_eq!(Path::new(v).canonicalize().unwrap(), std::env::current_exe().unwrap().canonicalize().unwrap());
     }
+}
+
+/// "<id> <agent>" for each step, one after the other, below `head`.
+fn chain(head: &str, ids: &[&str]) -> String {
+    let mut out = format!("flow = \"f\"\n{head}\n");
+    for (i, id) in ids.iter().enumerate() {
+        let after = if i == 0 { String::new() } else { format!("after = [\"{}\"]\n", ids[i - 1]) };
+        out.push_str(&format!("[[steps]]\nid = \"{id}\"\n{after}{AG}\n"));
+    }
+    out
+}
+
+/// (active seconds, cost) that the database holds for a run.
+fn used(e: &Engine, rid: &str) -> (f64, f64) {
+    let r = e.state().unwrap().q("select active, cost from runs where id = ?", &[rid.into()]).unwrap();
+    (r[0][0].f(), r[0][1].f())
+}
+
+fn reason(e: &Engine, rid: &str) -> String {
+    e.state().unwrap().run(rid).unwrap().unwrap().reason
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+fn wait_for_call(t: &T) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end && t.calls().is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn time_limit_stops_a_running_step_and_finally_still_runs() {
+    let t = T::new();
+    t.flow("f", &(chain("[limits]\ntime = \"3s\"", &["a", "b"]) + &format!("[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n")));
+    t.plan(json!({"a": {"sleep": 60}}));
+    let t0 = Instant::now();
+    let (e, rid, s) = t.run("f");
+    assert!(t0.elapsed() < Duration::from_secs(25), "the running agent was stopped");
+    assert_eq!(s, "failed");
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "skipped"), ("b", "skipped"), ("z", "passed")]));
+    assert_eq!(t.steps_called(), ["a", "z"]);
+    let why = reason(&e, &rid);
+    assert!(why.starts_with("limits.time reached: used 3") && why.ends_with("s of 3s"), "{why}");
+    assert_eq!(e.state().unwrap().step(&rid, "a").unwrap().reason, "run limit reached");
+    assert_eq!(e.state().unwrap().events(&rid, 200).unwrap().iter().filter(|x| x.kind == "limit_reached").count(), 1);
+}
+
+#[test]
+fn cost_limit_stops_the_next_step() {
+    let t = T::new();
+    t.fake_claude();
+    t.flow("f", &chain("[limits]\ncost_usd = 1.0", &["a", "b", "c"]));
+    t.plan(json!({"*": {"cost": 0.75}}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "failed");
+    assert_eq!(t.statuses(&e, &rid), st(&[("a", "passed"), ("b", "passed"), ("c", "skipped")]));
+    assert_eq!(reason(&e, &rid), "limits.cost_usd reached: used $1.50 of $1.00");
+    assert!(near(used(&e, &rid).1, 1.5));
+}
+
+#[test]
+fn a_run_with_nothing_left_to_do_passes_over_its_limit() {
+    let t = T::new();
+    t.fake_claude();
+    t.flow("f", &chain("[limits]\ncost_usd = 1.0", &["a"]));
+    t.plan(json!({"*": {"cost": 1.5}}));
+    assert_eq!(t.run("f").2, "passed");
+}
+
+#[test]
+fn loops_reviewers_and_retries_count_toward_the_cost_limit() {
+    let t = T::new();
+    t.fake_claude();
+    t.flow("f", "flow = \"f\"\n[limits]\ncost_usd = 1.0\n[[steps]]\nid = \"l\"\n[steps.check]\nagent = \"checker\"\nprompt = \"OK?\"\nmax_attempts = 9\n[[steps.loop]]\nid = \"w\"\nagent = \"worker\"\n[steps.loop.retry]\nmax_attempts = 2\n");
+    t.plan(json!({"w": [{"cost": 0.3, "outcome": "retry x"}, {"cost": 0.3}], "l.check": {"cost": 0.3, "outcome": "fail no"}}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!((s.as_str(), t.steps_called()), ("failed", ["l/w", "l/w", "l.check", "l/w"].map(String::from).to_vec()));
+    assert_eq!(reason(&e, &rid), "limits.cost_usd reached: used $1.20 of $1.00");
+}
+
+fn add_limits(t: &T, flow: &str, limits: &str) {
+    let p = t.flows.join(format!("{flow}.toml"));
+    let text = std::fs::read_to_string(&p).unwrap().replacen("\n", &format!("\n[limits]\n{limits}\n"), 1);
+    std::fs::write(&p, text).unwrap();
+}
+
+fn kids(e: &Engine, rid: &str) -> Vec<String> {
+    e.state().unwrap().child_runs(rid, "run-items").unwrap().into_iter().map(|r| r.status).collect()
+}
+
+#[test]
+fn for_each_children_count_toward_the_parent_and_a_forced_resume_finishes_them() {
+    let t = T::new();
+    t.fake_claude();
+    for_each_flows(&t, "continue", 1);
+    add_limits(&t, "batch", "cost_usd = 1.0");
+    t.plan(json!({"*": {"cost": 0.6}}));
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 4);
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    assert_eq!(kids(&e, &rid), ["passed", "passed", "aborted", "aborted"]);
+    assert_eq!(reason(&e, &rid), "limits.cost_usd reached: used $1.20 of $1.00");
+    assert!(near(used(&e, &rid).1, 1.2) && near(used(&e, &format!("{rid}.1")).1, 0.6));
+    // without --force a new runner starts nothing and says the same again
+    assert_eq!(t.engine().execute(&rid).unwrap(), "failed");
+    assert_eq!((t.calls().len(), reason(&e, &rid).as_str()), (2, "limits.cost_usd reached: used $1.20 of $1.00"));
+    // a forced resume may use the limit once more, on top of what was used
+    let e = t.engine();
+    e.reopen_aborted(&rid).unwrap();
+    assert_eq!(e.execute(&rid).unwrap(), "passed", "{}", reason(&e, &rid));
+    assert_eq!((t.calls().len(), kids(&e, &rid)), (4, vec!["passed".to_string(); 4]));
+    assert!(near(used(&e, &rid).1, 2.4));
+}
+
+#[test]
+fn parent_time_limit_stops_a_running_child() {
+    let t = T::new();
+    for_each_flows(&t, "continue", 1);
+    add_limits(&t, "batch", "time = \"3s\"");
+    t.plan(json!({"*": {"sleep": 60}}));
+    let e = t.engine();
+    let rid = start_batch(&t, &e, 2);
+    let t0 = Instant::now();
+    assert_eq!(e.execute(&rid).unwrap(), "failed");
+    assert!(t0.elapsed() < Duration::from_secs(25));
+    assert_eq!((t.calls().len(), kids(&e, &rid)), (1, vec!["aborted".to_string(); 2]));
+    assert!(reason(&e, &rid).starts_with("limits.time reached"), "{}", reason(&e, &rid));
+    let child = reason(&e, &format!("{rid}.1"));
+    assert!(child.contains(&format!("run {rid}: limits.time reached")), "{child}");
+}
+
+#[test]
+fn a_childs_own_limit_fails_only_that_item() {
+    for (mode, want, calls) in [("continue", ["failed", "failed"], 2), ("stop", ["failed", "skipped"], 1)] {
+        let t = T::new();
+        t.fake_claude();
+        for_each_flows(&t, mode, 1);
+        add_limits(&t, "item", "cost_usd = 0.5");
+        let p = t.flows.join("item.toml");
+        let text = std::fs::read_to_string(&p).unwrap() + &format!("[[steps]]\nid = \"more\"\nafter = [\"work\"]\n{AG}\n");
+        std::fs::write(&p, text).unwrap();
+        t.plan(json!({"*": {"cost": 0.6}}));
+        let e = t.engine();
+        let rid = start_batch(&t, &e, 2);
+        assert_eq!(e.execute(&rid).unwrap(), "failed");
+        assert_eq!((kids(&e, &rid), t.calls().len()), (want.map(String::from).to_vec(), calls), "{mode}");
+        assert_eq!(reason(&e, &format!("{rid}.1")), "limits.cost_usd reached: used $0.60 of $0.50");
+        assert!(reason(&e, &rid).contains("item(s) failed"), "{}", reason(&e, &rid));
+    }
+}
+
+#[test]
+fn time_and_cost_survive_resume_and_the_gap_does_not_count() {
+    let t = T::new();
+    t.fake_claude();
+    t.flow("f", &chain("[limits]\ntime = \"100s\"\ncost_usd = 9", &["a", "b", "c"]));
+    t.plan(json!({"a": {"cost": 0.5}, "b": [{"sleep": 60}, {"cost": 0.25}], "c": {"cost": 0.125}}));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    let live = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            while !t.steps_called().contains(&"b".to_string()) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            let live = used(&t.engine(), &rid).0; // what a crash would leave in the database
+            e.state().unwrap().request_abort(&rid).unwrap();
+            live
+        });
+        assert_eq!(e.execute(&rid).unwrap(), "aborted");
+        h.join().unwrap()
+    });
+    let (time1, cost1) = used(&e, &rid);
+    assert!(live >= 1.0 && live <= time1, "saved while a step runs: {live}, at the end: {time1}");
+    assert!(near(cost1, 0.5));
+    std::thread::sleep(Duration::from_millis(2000));
+    let e = t.engine();
+    e.reopen_aborted(&rid).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(e.execute(&rid).unwrap(), "passed");
+    let (time2, cost2) = used(&e, &rid);
+    let ran = t0.elapsed().as_secs_f64();
+    assert!(time2 > time1 && time2 <= time1 + ran + 0.01, "{time1} + {ran} != {time2}");
+    assert!(near(cost2, 0.875), "{cost2}");
+}
+
+#[test]
+fn a_crashed_run_keeps_its_used_time() {
+    let t = T::new();
+    t.flow("f", &chain("[limits]\ntime = \"100s\"", &["a"]));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    // what a killed runner leaves: a running run with its last saved time
+    e.state().unwrap().w("update runs set status = 'running', active = 100.5 where id = ?", &[rid.as_str().into()]).unwrap();
+    assert_eq!(t.engine().execute(&rid).unwrap(), "failed");
+    assert!(t.calls().is_empty(), "nothing starts after the limit");
+    assert!(reason(&e, &rid).ends_with("used 1m 40s of 1m 40s"), "{}", reason(&e, &rid));
+}
+
+#[test]
+fn a_resumed_session_reports_its_total_which_is_not_counted_twice() {
+    let t = T::new();
+    t.fake_claude();
+    let th = |id: &str, after: &str| format!("[[steps]]\nid = \"{id}\"\nafter = [{after}]\n{AG}\nthread = \"t\"\n");
+    t.flow("f", &format!("flow = \"f\"\n{}{}{}", th("a", ""), th("b", "\"a\""), th("c", "\"b\"")));
+    // b forgets its result first; c's CLI lost the total and starts at zero again
+    t.plan(json!({"a": {"cost": 0.4}, "b": [{"cost": 0.6, "outcome": "none"}, {"cost": 0.7}], "c": {"cost": 0.1}}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!((s.as_str(), t.steps_called().len()), ("passed", 4));
+    assert!(near(used(&e, &rid).1, 0.8), "{:?}", used(&e, &rid));
+}
+
+#[test]
+fn an_earlier_failure_or_abort_is_not_hidden_by_a_limit() {
+    // the step failed first; only the finally step used up the time
+    let t = T::new();
+    let text = chain("[limits]\ntime = \"3s\"", &["a"]) + &format!("[[steps]]\nid = \"z\"\n{AG}\nfinally = true\n");
+    t.flow("f", &text);
+    t.plan(json!({"a": {"outcome": "fail boom"}, "z": {"sleep": 4}}));
+    let (e, rid, s) = t.run("f");
+    assert_eq!(s, "failed");
+    let why = reason(&e, &rid);
+    assert!(why.starts_with("limits.time reached") && why.ends_with("; a: boom"), "{why}");
+    // the user aborted first
+    let t = T::new();
+    t.flow("f", &text);
+    t.plan(json!({"a": {"sleep": 60}, "z": {"sleep": 4}}));
+    let e = t.engine();
+    let rid = e.start("f", &[], None, None, None, None).unwrap();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            wait_for_call(&t);
+            e.state().unwrap().request_abort(&rid).unwrap();
+        });
+        assert_eq!(e.execute(&rid).unwrap(), "aborted");
+    });
 }

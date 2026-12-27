@@ -1280,6 +1280,172 @@ class AbortResume(Base):
         self.assertEqual(self.wait_run("r", timeout=30), "failed", "a resume does not re-open a finished failure")
 
 
+# ===================================================================== limits
+class RunLimits(Base):
+    def fake_claude(self) -> dict:
+        """Env in which the `claude` CLI on PATH is the fake agent, so calls have a cost."""
+        d = self.home / "bin"
+        d.mkdir()
+        if os.name == "nt":
+            (d / "claude.cmd").write_text(f'@"{PY}" -X utf8 -I "{FAKE}" %*\r\n', encoding="utf-8")
+        else:
+            (d / "claude").write_text(f'#!/bin/sh\nexec "{PY}" -X utf8 -I "{FAKE}" "$@"\n', encoding="utf-8")
+            (d / "claude").chmod(0o755)
+        return {"FLOW_PROVIDER": "claude", "PATH": f"{d}{os.pathsep}{os.environ['PATH']}"}
+
+    def limited(self, limits: str, tail: str = "") -> None:
+        self.flow("lim", f"""
+            flow = "lim"
+            [limits]
+            {limits}
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            {AGENT}
+        """)
+        with (self.flows / "lim.toml").open("a", encoding="utf-8") as f:
+            f.write(textwrap.dedent(tail))
+
+    def limits_json(self, rid: str) -> dict:
+        return json.loads(self.cli("status", rid, "--json").stdout)["limits"]
+
+    def test_bad_limits_exit_2(self):
+        for bad, needle in (('time = "soon"', "bad duration"), ("time = 0", "time must be more than 0"),
+                            ("cost_usd = -1", "cost_usd must be"), ("cost = 1", "unknown key(s) ['cost']")):
+            self.limited(bad)
+            for args in (("show", "lim"), ("start", "lim", "--run-id", "bad")):
+                p = self.cli(*args)
+                self.assertEqual(p.returncode, 2, p.out)
+                self.assertIn(needle, p.stderr)
+        self.assertFalse((self.runs / "bad").exists())
+
+    def test_cost_limit_status_and_forced_resume(self):
+        env = self.fake_claude()
+        self.limited("cost_usd = 1.0")
+        self.plan({"*": {"cost": 1.25}})
+        p = self.cli("show", "lim", env=env)
+        self.assertIn("limits: cost $1.00", p.stdout)
+        self.assertNotIn("warning", p.out)
+        p = self.start("lim", "r", expect=1, env=env)
+        self.assertNotIn("warning", p.out)
+        d = self.final("r")
+        self.assertEqual((d["status"], d["reason"]), ("failed", "limits.cost_usd reached: used $1.25 of $1.00"))
+        self.assertEqual(d["by"]["b"]["status"], "skipped")
+        s = self.cli("status", "r").stdout
+        self.assertIn("limits: cost $1.25 of $1.00", s)
+        self.assertEqual(self.limits_json("r")["cost_used_usd"], 1.25)
+        # a plain resume says what to do and starts nothing, every time
+        for _ in range(2):
+            p = self.cli("resume", "r", env=env)
+            self.assertEqual(p.returncode, 3, p.out)
+            self.assertIn("limits.cost_usd reached: used $1.25 of $1.00", p.stderr)
+            self.assertIn("--force", p.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        p = self.cli("resume", "r", "--force", env=env)
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual([c["step"] for c in self.calls()], ["a", "b"])
+        self.assertIn("limits: cost $2.50 of $2.25", self.cli("status", "r").stdout)
+
+    def test_cost_limit_without_cost_data_is_not_silent(self):
+        self.limited("cost_usd = 1.0")
+        want = "limits.cost_usd counts only what Claude reports. No cost is known for: command"
+        p = self.cli("show", "lim")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertIn("warning: " + want, p.out)
+        self.assertIn("warning: " + want, self.start("lim", "r").stderr)
+        s = self.cli("status", "r").stdout
+        self.assertIn("limits: cost $0.00 of $1.00 (2 calls without a known cost)", s)
+        self.assertIn("warning: " + want, s)
+        j = self.limits_json("r")
+        self.assertEqual((j["calls_without_cost"], j["no_cost"]), (2, "command"))
+        # a reviewer, a question and the flow of a batch count too
+        self.limited("cost_usd = 1.0", """
+            provider = "claude"
+            [steps.check]
+            question = "ok?"
+            text = "x"
+            agent = "checker"
+            provider = "codex"
+            prompt = "ok?"
+            [[steps]]
+            id = "batch"
+            [steps.for_each]
+            flow = "item"
+            items = "x.json"
+            item_vars = { k = "{k}" }
+        """)
+        self.flow("item", """
+            flow = "item"
+            [vars.k]
+            required = true
+            [[steps]]
+            id = "w"
+            agent = "worker"
+            provider = "copilot"
+        """)
+        p = self.cli("show", "lim", env={"FLOW_PROVIDER": "", "FLOW_AGENT_COMMAND": None})
+        self.assertIn("known for: codex, command, copilot, decision models", p.out)
+        # an item flow with a limit of its own warns when it runs
+        self.flow("item", """
+            flow = "item"
+            [limits]
+            cost_usd = 1
+            [[steps]]
+            id = "w"
+            agent = "worker"
+        """)
+        (self.home / "x.json").write_text("[1]", encoding="utf-8")
+        self.flow("outer", """
+            flow = "outer"
+            [[steps]]
+            id = "batch"
+            [steps.for_each]
+            flow = "item"
+            items = "{{home}}/x.json"
+        """)
+        p = self.start("outer", "o")
+        self.assertIn("o.1: warning: " + want, p.stdout)
+        # without a cost limit there is nothing to warn about
+        self.limited('time = "1h"')
+        p = self.cli("show", "lim")
+        self.assertIn("limits: time 1h", p.stdout)
+        self.assertNotIn("warning", p.out)
+
+    def test_time_survives_a_killed_runner(self):
+        self.limited('time = "8s"')
+        self.plan({"a": [{"sleep": 60}, {}], "b": {"sleep": 60}})
+        pid = self.detached_pid(self.start("lim", "r", "--detach"))
+        self.wait_for(lambda: self.limits_json("r")["time_used_s"] >= 2, 30, "saved time")
+        kill_tree(pid)
+        time.sleep(1.0)
+        used = self.limits_json("r")["time_used_s"]
+        time.sleep(2.0)
+        self.assertEqual(self.limits_json("r")["time_used_s"], used, "no runner, no time")
+        t0 = time.time()
+        p = self.cli("resume", "r")
+        ran = time.time() - t0
+        self.assertEqual(p.returncode, 1, p.out)
+        self.assertLess(ran, 8 - used + 4, "only the rest of the time was left")
+        d = self.final("r")
+        self.assertEqual((d["by"]["a"]["status"], d["by"]["b"]["status"]), ("passed", "skipped"))
+        self.assertRegex(d["reason"], r"^limits\.time reached: used 8(\.\d)?s of 8s$")
+        self.assertRegex(self.cli("status", "r").stdout, r"limits: time 8(\.\d)?s of 8s\n")
+
+    def test_status_without_limits_shows_none(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            {AGENT}
+        """)
+        self.start("s", "r")
+        self.assertNotIn("limits", self.cli("status", "r").stdout)
+        self.assertIsNone(self.limits_json("r"))
+
+
 # ===================================================================== sessions / env / providers / utf-8
 class SessionsEnv(Base):
     def test_continuation_group_reuses_session(self):

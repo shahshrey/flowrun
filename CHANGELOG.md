@@ -16,6 +16,7 @@ New:
 - Agent checks: `[steps.check]` with `agent` and `prompt` lets an independent reviewer accept or reject a step.
 - `provider`, `model`, `effort` and `context` on a step or its reviewer choose the CLI, model, reasoning level and context size for that step.
 - Decision models: a `question` in `[steps.check]` accepts or rejects a step, and `[steps.decide]` answers yes/no or picks one of `choices` for later steps. They run through the GitHub Copilot CLI or your own command.
+- `[limits]` with `time` and `cost_usd` stops a whole run, with its loops, reviewers and `for_each` runs, when it used too much. `finally` steps still run, `status` shows the use, and `resume --force` lets the run go on. Only Claude reports a cost; flowrun warns when a flow with `cost_usd` uses something else.
 - Agents see how their step is checked before they start, and may choose which files to change.
 - A check that cannot judge (exit 75, reviewer crash) no longer uses up an attempt.
 - `done fail` and `done retry` keep up to 4000 characters of the reason.
@@ -31,6 +32,7 @@ Fixes:
 - `timeout` and `finally` on a loop or batch step had no (or only a partial) effect. They are errors now.
 - Fixed: `flowrun init` pinned a Claude model that is not available to every account, so the quick start could fail. No model is pinned now.
 - Fixed: in a loop, a failed check's output was also sent to later steps, so an independent reviewer was told to "fix" the previous verdict. Only the loop's first steps get it now.
+- An agent that waits for a free slot now stops waiting as soon as the run is aborted.
 
 ## 0.1.0
 

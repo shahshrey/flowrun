@@ -10,7 +10,7 @@ use crate::flow::{self as fl, Flow, Kind, Step};
 use crate::lock::FileLock;
 use crate::pyfmt::{self, dumps_indent1, head, list_repr, posix, pstr, repr, tail, unique};
 use crate::sha256;
-use crate::state::{is_done, is_ok, State, F};
+use crate::state::{is_done, is_ok, State, Stop, F};
 use serde_json::{json, Map, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -93,13 +93,20 @@ struct Sem {
 }
 
 impl Sem {
-    fn acquire(&self) -> SemGuard<'_> {
-        let mut g = self.n.lock().unwrap_or_else(|e| e.into_inner());
-        while *g <= 0 {
-            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    /// None: the run stopped while it waited.
+    fn acquire(&self, stopped: &dyn Fn() -> bool) -> Option<SemGuard<'_>> {
+        loop {
+            let g = self.n.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.cv.wait_timeout_while(g, std::time::Duration::from_millis(200), |n| *n <= 0).unwrap_or_else(|e| e.into_inner()).0;
+            if *g > 0 {
+                *g -= 1;
+                return Some(SemGuard(self));
+            }
+            drop(g);
+            if stopped() {
+                return None;
+            }
         }
-        *g -= 1;
-        SemGuard(self)
     }
 }
 
@@ -141,6 +148,9 @@ enum Reply {
 
 /// How often a check that gives no verdict is run before the step fails.
 const CHECK_TRIES: u32 = 3;
+/// Reasons of a step that was skipped because the whole run stops. A forced resume opens them again.
+const ABORTED: &str = "run aborted";
+const LIMITED: &str = "run limit reached";
 /// Exit code of a script (EX_TEMPFAIL) that could not do its job right now.
 const TEMPFAIL: i64 = 75;
 
@@ -517,6 +527,8 @@ impl Engine {
         let _lock = FileLock::acquire(&self.cfg.runs_root.join(".locks").join(format!("{rid}.create.lock")))?;
         let st = self.state()?;
         st.reserve_run(&rid, &f.name, &vars_j, &run_dir_s, parent, parent_step, item_index)?;
+        st.set_limits(&rid, &f.limits)?;
+        st.set_no_cost(&rid, &self.no_cost(&f))?;
         if let Some(p) = self.forced_provider() {
             st.set_forced_provider(&rid, p)?;
         }
@@ -596,7 +608,8 @@ impl Engine {
         res
     }
 
-    /// Forced resume of an aborted run: clear the abort flag and re-open what the abort skipped.
+    /// Forced resume of a run that was aborted or reached a limit: clear that, and re-open what it
+    /// skipped. After a limit, the run may use its limits once more on top of what it used.
     pub fn reopen_aborted(&self, rid: &str) -> R<i64> {
         let r = self.state()?.run(rid)?.ok_or_else(|| Error::Other(format!("'no run {rid}'")))?;
         let _l = FileLock::acquire(&Path::new(&r.run_dir).join(".runner.lock"))?;
@@ -606,19 +619,27 @@ impl Engine {
 
     fn reopen_aborted_tx(&self, rid: &str) -> R<i64> {
         let st = self.st();
-        let _ = self.snapshot_flow(rid)?;
+        let f = self.snapshot_flow(rid)?;
         st.clear_abort(rid)?;
+        let own_limit = |r: &str| -> R<bool> { Ok(st.usage(r)?.is_some_and(|u| !u.limit_hit.is_empty())) };
+        let limited = own_limit(rid)?;
+        if limited {
+            st.set_limits(rid, &f.limits)?;
+        }
         let mut n = 0i64;
         let mut todo = vec![rid.to_string()];
         while let Some(r) = todo.pop() {
+            if own_limit(&r)? {
+                continue; // an item that failed on its own limit stays failed
+            }
             let kids = st.tx(|| {
                 let mut rows: Vec<(String, String)> = st
-                    .q("select path, reason from steps where run = ? and status = 'skipped' and reason in ('run aborted', 'never became ready')", &[r.as_str().into()])?
+                    .q("select path, reason from steps where run = ? and status = 'skipped' and reason in (?, ?, 'never became ready')", &[r.as_str().into(), ABORTED.into(), LIMITED.into()])?
                     .iter()
                     .map(|x| (x[0].s(), x[1].s()))
                     .collect();
                 let row_r = st.run(&r)?;
-                if r != rid && row_r.as_ref().is_some_and(|x| x.status != "aborted") && !rows.iter().any(|x| x.1 == "run aborted") {
+                if r != rid && row_r.as_ref().is_some_and(|x| x.status != "aborted") && !rows.iter().any(|x| x.1 == ABORTED || x.1 == LIMITED) {
                     rows.clear(); // a descendant the abort never reached
                 }
                 let mut reopened: Vec<String> = vec![];
@@ -661,7 +682,7 @@ impl Engine {
             })?;
             todo.extend(kids);
         }
-        st.event_j(rid, None, "abort_cleared", &json!({"reopened_steps": n}))?;
+        st.event_j(rid, None, if limited { "limits_renewed" } else { "abort_cleared" }, &json!({"reopened_steps": n}))?;
         Ok(n)
     }
 
@@ -695,6 +716,13 @@ impl Engine {
             st.event_j(rid, None, "resumed", &json!({"reset_running": n}))?;
             self.say(&format!("{rid}: resumed, {n} interrupted step(s) back to pending"));
         }
+        let no_cost = self.no_cost(&f);
+        let changed = st.usage(rid)?.is_some_and(|u| u.no_cost != no_cost); // resumed with another --provider
+        st.set_no_cost(rid, &no_cost)?;
+        if !no_cost.is_empty() && (changed || st.run(rid)?.is_some_and(|r| r.parent.is_some())) {
+            self.say(&format!("{rid}: warning: {}", no_cost_warning(&no_cost))); // `start` told the rest
+        }
+        st.start_clock(rid)?;
         st.set_run(rid, "running", "")?;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<(String, String)> {
             let (mut status, mut reason) = self.run_steps(rid, run_dir, &f.steps, "", "")?;
@@ -719,12 +747,25 @@ impl Engine {
                 ("failed".into(), format!("engine error: {m}"))
             }
         };
-        if st.abort_requested(rid)? && status != "passed" {
-            status = "aborted".into();
-            if reason.is_empty() {
-                reason = "aborted by request".into();
+        if status != "passed" {
+            match st.stopping(rid)? {
+                Some(Stop::Limit { run, reason: limit }) if run == rid => {
+                    // keep what failed for another reason
+                    reason = if status == "failed" { format!("{limit}; {reason}") } else { limit };
+                    status = "failed".into();
+                }
+                Some(stop) => {
+                    status = "aborted".into();
+                    if let Stop::Limit { run, reason: limit } = stop {
+                        reason = format!("stopped with run {run}: {limit}");
+                    } else if reason.is_empty() {
+                        reason = "aborted by request".into();
+                    }
+                }
+                None => {}
             }
         }
+        st.stop_clock(rid)?;
         st.set_run(rid, &status, &reason)?;
         st.event_j(rid, None, "finished", &json!({"status": status, "reason": reason}))?;
         self.write_status(rid, run_dir)?;
@@ -776,7 +817,7 @@ impl Engine {
             let (tx, rx) = std::sync::mpsc::channel::<(String, Result<R<()>, String>)>();
             let mut running: HashSet<String> = HashSet::new();
             loop {
-                let aborting = st.abort_requested(rid)?;
+                let aborting = st.stopping(rid)?.is_some();
                 let mut progressed = false;
                 // statuses of this list, refreshed per scan; this thread's own writes update it
                 let mut stat: HashMap<String, String> = HashMap::new();
@@ -796,7 +837,7 @@ impl Engine {
                     let bad: Vec<String> = s.after.iter().zip(&needs).filter(|(_, x)| !is_ok(x)).map(|(n, _)| n.clone()).collect();
                     let path = format!("{prefix}{}", s.id);
                     if aborting && !s.is_finally() {
-                        self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())])?;
+                        self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())])?;
                         stat.insert(s.id.clone(), "skipped".into());
                         progressed = true;
                         continue;
@@ -878,11 +919,11 @@ impl Engine {
             let row = st.step(rid, &format!("{prefix}{first}"))?;
             return Ok(("failed".into(), head(&format!("{first}: {}", row.reason), 500).to_string()));
         }
-        if !skipped.is_empty() && !st.abort_requested(rid)? {
+        if !skipped.is_empty() && st.stopping(rid)?.is_none() {
             return Ok(("failed".into(), format!("skipped: {}", list_repr(&skipped))));
         }
         if !skipped.is_empty() {
-            return Ok(("aborted".into(), "run aborted".into()));
+            return Ok(("aborted".into(), self.stop_word(rid)?.into()));
         }
         if stats.iter().any(|(_, x)| !is_ok(x)) {
             return Ok(("failed".into(), "a step ended without an OK status".into()));
@@ -989,11 +1030,44 @@ impl Engine {
         Ok(())
     }
 
-    fn abort_probe<'a>(&'a self, rid: &'a str, s: &Step) -> Option<impl Fn() -> bool + 'a> {
-        if s.is_finally() {
-            return None; // finally steps run on after an abort
+    /// True when the step must stop: abort, or a limit of the run or a run above it. Finally steps
+    /// run on, but they ask too, because that saves the used time.
+    fn abort_probe<'a>(&'a self, rid: &'a str, s: &Step) -> impl Fn() -> bool + 'a {
+        let finally = s.is_finally();
+        move || self.st().stopping(rid).is_ok_and(|x| x.is_some()) && !finally
+    }
+
+    /// The reason of the steps that a stopping run skips.
+    fn stop_word(&self, rid: &str) -> R<&'static str> {
+        Ok(if matches!(self.st().stopping(rid)?, Some(Stop::Limit { .. })) { LIMITED } else { ABORTED })
+    }
+
+    /// What this flow (with its for_each flows) runs that never tells its cost; "" without a cost limit.
+    pub fn no_cost(&self, f: &Flow) -> String {
+        let mut out = std::collections::BTreeSet::new();
+        if f.limits.cost_usd.is_some() {
+            self.find_no_cost(&f.steps, &mut HashSet::new(), &mut out);
         }
-        Some(move || self.st().abort_requested(rid).unwrap_or(false))
+        out.into_iter().collect::<Vec<_>>().join(", ")
+    }
+
+    fn find_no_cost(&self, steps: &[Step], seen: &mut HashSet<String>, out: &mut std::collections::BTreeSet<String>) {
+        for s in steps {
+            let reviewer = s.check.as_ref().and_then(|c| Some((c.agent.as_deref()?, &c.cli)));
+            for (agent, cli) in s.agent().map(|a| (a, &s.cli)).into_iter().chain(reviewer) {
+                out.extend(self.spec_for(agent, cli).map(|x| x.provider).filter(|p| !ag::reports_cost(p)));
+            }
+            if s.decide.is_some() || s.check.as_ref().is_some_and(|c| c.question.is_some()) {
+                out.insert("decision models".into());
+            }
+            if let Some(fe) = s.for_each.as_ref().filter(|fe| seen.insert(fe.flow.clone())) {
+                match self.load(&fe.flow, &fe.item_vars, "<run_dir>", "<run>") {
+                    Ok(f) => self.find_no_cost(&f.steps, seen, out),
+                    Err(_) => out.extend([format!("perhaps flow {} (not readable without its items)", fe.flow)]),
+                }
+            }
+            self.find_no_cost(&s.loop_steps, seen, out);
+        }
     }
 
     // ------------------------------------------------------------------ one step
@@ -1023,12 +1097,12 @@ impl Engine {
         let soft = s.retry.as_ref().is_some_and(|r| r.on_exhausted == "continue");
         let (mut last_reason, mut last_class) = (row.reason.clone(), row.failure_class.clone());
         let probe = self.abort_probe(rid, s);
-        let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);
+        let abort: Option<&dyn Fn() -> bool> = Some(&probe);
         let aborted = || abort.is_some_and(|f| f());
         let mut resume_check = s.check.is_some() && row.phase == "check"; // stopped while the finished work was judged
         while attempts_done < max_att {
             if aborted() {
-                return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+                return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
             }
             let n = attempts_done + 1;
             let work_done = std::mem::take(&mut resume_check);
@@ -1045,7 +1119,7 @@ impl Engine {
                 Err(e) => return Err(e),
             };
             if res != "pass" && aborted() {
-                return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+                return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
             }
             if res == "pass" && !work_done && !s.outputs.is_empty() {
                 match read_outputs(&outputs_file(run_dir, &path), &s.outputs) {
@@ -1069,7 +1143,7 @@ impl Engine {
                 if let Some(verdict) = r {
                     let ok = matches!(verdict, Verdict::Pass);
                     if !ok && aborted() {
-                        return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason("run aborted".into())]);
+                        return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason(self.stop_word(rid)?.into())]);
                     }
                     let check_out = match verdict {
                         Verdict::Pass => String::new(),
@@ -1161,7 +1235,7 @@ impl Engine {
             clear_outputs(run_dir, path)?;
             let prompt = ag::build_prompt(spec, &s.title, &task, feedback, n, sid.is_some(), self.cfg.home_cfg.protocol.as_deref());
             let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, &prompt, sid.as_deref(), &outcome_file, timeout, abort)? else {
-                return Ok(fail("transient", "not started: run aborted"));
+                return Ok(fail("transient", "not started: the run stops"));
             };
             if !grp.is_empty() && r.rc == 0 {
                 if let Some(id) = r.session_id.as_deref().filter(|x| !x.is_empty()) {
@@ -1185,7 +1259,7 @@ impl Engine {
         if let (0, false, false, Some(id)) = (res.rc, res.timed_out, outcome_file.exists(), res.session_id.clone()) {
             st.event(rid, Some(path), "reminder", "the agent ended without recording a result")?;
             let Some(r) = self.agent_turn(rid, run_dir, spec, path, n, &ag::reminder(spec), Some(&id), &outcome_file, timeout, abort)? else {
-                return Ok(fail("transient", "not started: run aborted"));
+                return Ok(fail("transient", "not started: the run stops"));
             };
             if outcome_file.exists() || r.timed_out || abort.is_some_and(|f| f()) {
                 res = r;
@@ -1221,7 +1295,7 @@ impl Engine {
         Ok(fail("transient", format!("agent exited {} without recording an outcome: {}", res.rc, tail(&res.summary, 300))))
     }
 
-    /// One call of the agent's CLI. None: the run was aborted before it could start.
+    /// One call of the agent's CLI. None: the run was aborted or reached a limit before it could start.
     #[allow(clippy::too_many_arguments)]
     fn agent_turn(&self, rid: &str, run_dir: &Path, spec: &AgentSpec, path: &str, n: i64, prompt: &str, sid: Option<&str>, outcome_file: &Path,
                   timeout: f64, abort: Option<&dyn Fn() -> bool>) -> R<Option<ag::AgentResult>> {
@@ -1231,18 +1305,19 @@ impl Engine {
         let _ = std::fs::create_dir(&workdir);
         let log = unique(&run_dir.join("logs").join(format!("{}.{n}.log", pyfmt::safe_name(path))));
         let r = {
-            let _gslot = self.global_sem.as_ref().map(|g| g.acquire());
-            let _slot = self.sems[&spec.name].acquire();
-            if abort.is_some_and(|f| f()) {
-                st.event(rid, Some(path), "not_started", "run aborted while waiting for an agent slot")?;
+            let stopped = || abort.is_some_and(|f| f());
+            let _gslot = self.global_sem.as_ref().map(|g| g.acquire(&stopped));
+            let _slot = self.sems[&spec.name].acquire(&stopped);
+            if stopped() {
+                st.event(rid, Some(path), "not_started", &format!("{} while waiting for an agent slot", self.stop_word(rid)?))?;
                 return Ok(None);
             }
             let model = if spec.model.is_empty() { String::new() } else { format!(" {}", spec.model) };
             self.say(&format!("{rid} {path}: agent {} ({}{model}{}) attempt {n}", spec.name, spec.provider, if sid.is_some() { ", resume" } else { "" }));
             ag::run_agent(spec, prompt, sid, &env, &workdir, &log, abort, Some(timeout))?
         };
-        st.event_j(rid, Some(path), "agent_exit",
-                   &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "effort": spec.effort, "context": spec.context, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}))?;
+        st.agent_exit(rid, path,
+                   &json!({"rc": r.rc, "provider": spec.provider, "model": spec.model, "effort": spec.effort, "context": spec.context, "session": r.session_id, "cost_usd": r.cost_usd, "timed_out": r.timed_out}), sid)?;
         Ok(Some(r))
     }
 
@@ -1359,7 +1434,7 @@ impl Engine {
         let timeout = timeout.filter(|t| *t != 0.0).unwrap_or(60.0);
         let log = unique(&run_dir.join("logs").join(format!("{}.{tag}.decision.log", pyfmt::safe_name(path))));
         let r = {
-            let _slot = self.global_sem.as_ref().map(|g| g.acquire());
+            let _slot = self.global_sem.as_ref().map(|g| g.acquire(&|| abort.is_some_and(|f| f())));
             ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, &[]), run_dir, timeout, &log, abort)?
         };
         let reply = if r.timed_out {
@@ -1467,13 +1542,13 @@ impl Engine {
         let mut feedback = if row.feedback.is_empty() { outer_feedback.to_string() } else { row.feedback.clone() };
         let max_pass = c.max_attempts.max(1);
         let probe = self.abort_probe(rid, s);
-        let abort: Option<&dyn Fn() -> bool> = probe.as_ref().map(|f| f as &dyn Fn() -> bool);
+        let abort: Option<&dyn Fn() -> bool> = Some(&probe);
         let aborted = || abort.is_some_and(|f| f());
         let sub = format!("{path}/");
         while passes_done < max_pass {
             let n = passes_done + 1;
             if aborted() {
-                return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+                return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
             }
             if phase != "check" {
                 if phase != "children" {
@@ -1488,7 +1563,7 @@ impl Engine {
                 }
                 let (status, reason) = self.run_steps(rid, run_dir, &s.loop_steps, &sub, &feedback)?;
                 if status == "aborted" || (status != "passed" && aborted()) {
-                    return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+                    return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
                 }
                 if status != "passed" {
                     let hard = st.steps(rid)?.iter().any(|r| r.failure_class == "hard" && r.status == "failed" && r.path.starts_with(&sub));
@@ -1531,7 +1606,7 @@ impl Engine {
             };
             let ok = matches!(verdict, Verdict::Pass);
             if !ok && aborted() {
-                return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason("run aborted".into())]);
+                return self.finish(rid, &path, "skipped", &[F::CheckAttempts(checks_done), F::Reason(self.stop_word(rid)?.into())]);
             }
             let out = match verdict {
                 Verdict::Pass => String::new(),
@@ -1749,12 +1824,14 @@ impl Engine {
         }
         let drifted: Mutex<Vec<(i64, Vec<String>)>> = Mutex::new(vec![]);
         self.say(&format!("{rid} {path}: for_each {} item(s) of {}, {} to run", child_ids.len(), fe.flow, todo.len()));
+        // stopped by a run above it or by an abort; not by a limit of its own
+        let stopped = |c: &str| -> R<bool> { Ok(st.stopping(c)?.is_some_and(|x| !matches!(x, Stop::Limit { run, .. } if run == c))) };
         let run_item = |c: &str| -> R<()> {
             if stop.load(Ordering::SeqCst) {
                 return st.set_run(c, "skipped", "an earlier item failed (on_item_fail = stop)");
             }
-            if st.abort_requested(c)? {
-                return st.set_run(c, "aborted", "run aborted");
+            if stopped(c)? {
+                return st.set_run(c, "aborted", self.stop_word(c)?);
             }
             let i = index[c];
             let d = if unstarted(c)? { ref_drift(files.get(i).map(|v| v.as_slice()).unwrap_or(&[])) } else { vec![] };
@@ -1769,7 +1846,7 @@ impl Engine {
                 return Ok(());
             }
             self.child(c);
-            if fe.on_item_fail == "stop" && status_of(c)? != "passed" && !st.abort_requested(c)? {
+            if fe.on_item_fail == "stop" && status_of(c)? != "passed" && !stopped(c)? {
                 stop.store(true, Ordering::SeqCst);
             }
             Ok(())
@@ -1808,8 +1885,8 @@ impl Engine {
             drifted.sort_by_key(|x| x.0);
             return self.finish(rid, &path, "failed", &hard(format!("for_each: files referenced by items changed after validation: {}; remaining items were not started", drift_text(&drifted))));
         }
-        if st.abort_requested(rid)? {
-            return self.finish(rid, &path, "skipped", &[F::Reason("run aborted".into())]);
+        if !failed.is_empty() && st.stopping(rid)?.is_some() {
+            return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
         }
         if failed.is_empty() {
             return self.finish(rid, &path, "passed", &[]);
@@ -1838,6 +1915,10 @@ impl Engine {
             let _ = st.set_run(cid, "failed", &format!("engine error: {e}"));
         }
     }
+}
+
+pub fn no_cost_warning(what: &str) -> String {
+    format!("limits.cost_usd counts only what Claude reports. No cost is known for: {what}")
 }
 
 fn vars_json(v: &[(String, String)]) -> J {
@@ -1932,6 +2013,14 @@ fn fill(template: &str, item: &J) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waiting_for_a_slot_ends_when_the_run_stops() {
+        let s = Sem { n: Mutex::new(1), cv: Condvar::new() };
+        let held = s.acquire(&|| true).expect("a free slot needs no wait");
+        assert!(s.acquire(&|| true).is_none());
+        drop(held);
+        assert!(s.acquire(&|| false).is_some());
+    }
     #[test]
     fn fill_items() {
         let it = json!({"key": "a", "n": 2});

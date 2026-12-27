@@ -2,7 +2,7 @@
 //!
 //!   flowrun show <flow> [--var k=v ...]             validate + print the step graph
 //!   flowrun start <flow> [--var k=v ...] [--detach] [--provider claude|codex|copilot|command] [--run-id ID]
-//!   flowrun resume <run id> [--detach] [--force]    --force: resume an aborted run (clears the abort)
+//!   flowrun resume <run id> [--detach] [--force]    --force: go on after an abort or a reached limit
 //!   flowrun status [<run id>]                       one run in detail, or the recent runs
 //!   flowrun abort <run id>                          stop a run (kills running agents and checks)
 //!   flowrun events <run id> [--n 50]
@@ -203,7 +203,7 @@ flowrun CLI: run TOML flows with agent CLIs.
   flowrun init [<dir>]                            scaffold flows/, agents/ and flowrun.toml
   flowrun show <flow> [--var k=v ...]             validate + print the step graph
   flowrun start <flow> [--var k=v ...] [--detach] [--provider claude|codex|copilot|command] [--run-id ID]
-  flowrun resume <run id> [--detach] [--force]    --force: resume an aborted run (clears the abort)
+  flowrun resume <run id> [--detach] [--force]    --force: go on after an abort or a reached limit
   flowrun status [<run id>] [--json] [--timings]  one run in detail (with timings/JSON), or recent runs
   flowrun logs <run id> [<step>] [--follow]       print or stream step logs for a run
   flowrun abort <run id>                          stop a run (kills running agents and checks)
@@ -432,6 +432,17 @@ fn cmd_logs(st: &state::State, rid: &str, step_filter: Option<&str>, follow: boo
     Ok(0)
 }
 
+/// "limits: time 2h, cost $5.00" for `show`, with the used amounts for `status`.
+fn print_limits(time: Option<String>, cost: Option<String>, no_cost: &str) {
+    let parts: Vec<String> = time.map(|t| format!("time {t}")).into_iter().chain(cost.map(|c| format!("cost {c}"))).collect();
+    if !parts.is_empty() {
+        out(&format!("  limits: {}", parts.join(", ")));
+    }
+    if !no_cost.is_empty() {
+        out(&format!("  warning: {}", engine::no_cost_warning(no_cost)));
+    }
+}
+
 fn cmd_status(st: &state::State, rid: Option<&str>, as_json: bool, timings: bool) -> Result<i32, Error> {
     let Some(rid) = rid else {
         let runs = st.list_runs(30)?;
@@ -461,7 +472,14 @@ fn cmd_status(st: &state::State, rid: Option<&str>, as_json: bool, timings: bool
     };
     let steps = st.steps(rid)?;
     let children = st.children_of(rid)?;
+    let u = st.usage(rid)?.unwrap_or_default();
+    let limit = |x: f64| Some(x).filter(|x| *x > 0.0);
     if as_json {
+        let limits = (u.time_limit + u.cost_limit > 0.0).then(|| serde_json::json!({
+            "time_s": limit(u.time_limit), "time_used_s": limit(u.time_limit).map(|_| (u.active * 10.0).round() / 10.0),
+            "cost_usd": limit(u.cost_limit), "cost_used_usd": limit(u.cost_limit).map(|_| u.cost),
+            "calls_without_cost": limit(u.cost_limit).map(|_| u.uncosted), "no_cost": u.no_cost,
+        }));
         let step_json: Vec<serde_json::Value> = steps.iter().map(|s| {
             let dur = match (s.started, s.finished) {
                 (Some(a), Some(b)) if b >= a => Some(((b - a) * 10.0).round() / 10.0),
@@ -482,7 +500,7 @@ fn cmd_status(st: &state::State, rid: Option<&str>, as_json: bool, timings: bool
             "id": r.id, "flow": r.flow, "status": r.status, "dir": r.run_dir,
             "created": r.created, "updated": r.updated,
             "elapsed_s": ((r.updated - r.created).max(0.0) * 10.0).round() / 10.0,
-            "reason": r.reason, "steps": step_json, "items": child_json,
+            "reason": r.reason, "limits": limits, "steps": step_json, "items": child_json,
         });
         out(&serde_json::to_string_pretty(&payload).unwrap_or_default());
         return Ok(0);
@@ -490,6 +508,12 @@ fn cmd_status(st: &state::State, rid: Option<&str>, as_json: bool, timings: bool
     let elapsed = if timings { format!("  elapsed={:.1}s", (r.updated - r.created).max(0.0)) } else { String::new() };
     out(&format!("{rid}  {}  {}{elapsed}  {}", r.flow, r.status, r.reason));
     out(&format!("  dir: {}", r.run_dir));
+    let unknown = match u.uncosted {
+        0 => String::new(),
+        n => format!(" ({n} call{} without a known cost)", if n == 1 { "" } else { "s" }),
+    };
+    print_limits(limit(u.time_limit).map(|t| format!("{} of {}", pyfmt::duration(u.active), pyfmt::duration(t))),
+                 limit(u.cost_limit).map(|c| format!("{} of {}{unknown}", pyfmt::usd(u.cost), pyfmt::usd(c))), &u.no_cost);
     for s in steps {
         let extra = if s.attempts != 0 { format!(" attempts={}", s.attempts) } else { String::new() };
         let dur = if timings { format!(" {:>8}", fmt_dur(s.started, s.finished)) } else { String::new() };
@@ -637,7 +661,9 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
         "show" => {
             let vars = parse_vars(&a.all("--var"));
             let f = e.load(&a.pos[0], &vars, "<run_dir>", "<run>")?;
-            out(&format!("{}: {}\n", f.name, f.description));
+            out(&format!("{}: {}", f.name, f.description));
+            print_limits(f.limits.time.map(pyfmt::duration), f.limits.cost_usd.map(pyfmt::usd), &e.no_cost(&f));
+            out("");
             print_graph(&f.steps, "");
             Ok(0)
         }
@@ -654,6 +680,10 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
             let vars = parse_vars(&a.all("--var"));
             let rid = e.start(&a.pos[0], &vars, None, None, None, a.opt("--run-id"))?;
             out(&format!("run {rid}  dir {}", pstr(&e.cfg.runs_root.join(&rid))));
+            let no_cost = e.state()?.usage(&rid)?.unwrap_or_default().no_cost;
+            if !no_cost.is_empty() {
+                eout(&format!("warning: {}", engine::no_cost_warning(&no_cost)));
+            }
             if a.flag("--detach") {
                 let mut args = vec!["_exec".to_string(), rid.clone()];
                 if let Some(p) = provider {
@@ -683,13 +713,21 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
                                   r.parent_step.as_deref().unwrap_or("None")));
                     return Ok(2);
                 }
-                if r.status == "aborted" || st.abort_requested(&rid)? {
+                let hit = st.usage(&rid)?.unwrap_or_default().limit_hit;
+                if r.status == "aborted" || r.abort != 0 {
                     if !a.flag("--force") {
                         eout(&format!("run {rid} was aborted; resume it with --force to clear the abort and continue"));
                         return Ok(3);
                     }
                     let n = e.reopen_aborted(&rid)?;
                     out(&format!("abort cleared for {rid}; {n} skipped step(s) re-opened"));
+                } else if !hit.is_empty() && (r.status == "failed" || a.flag("--force")) {
+                    if !a.flag("--force") {
+                        eout(&format!("run {rid} stopped: {hit}; resume it with --force to let it use its limits once more, on top of what it used"));
+                        return Ok(3);
+                    }
+                    let n = e.reopen_aborted(&rid)?;
+                    out(&format!("limits start again for {rid}, on top of what it used; {n} skipped step(s) re-opened"));
                 }
                 if a.flag("--detach") {
                     let mut args = vec!["_exec".to_string(), rid.clone()];

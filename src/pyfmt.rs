@@ -438,6 +438,21 @@ pub fn local_time(ts: f64) -> (u32, u32, u32, u32, u32, u32) {
     crate::sys::local_time(ts)
 }
 
+/// Seconds as people write them: "3.2s", "45s", "1m 5s", "2h".
+pub fn duration(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    if t < 60 {
+        return format!("{:.1}", (secs.max(0.0) * 10.0).floor() / 10.0).trim_end_matches(".0").to_string() + "s";
+    }
+    let parts: Vec<String> = [(t / 3600, "h"), (t / 60 % 60, "m"), (t % 60, "s")].iter().filter(|(n, _)| *n > 0).map(|(n, u)| format!("{n}{u}")).collect();
+    parts.join(" ")
+}
+
+/// Dollars; small amounts with more digits.
+pub fn usd(v: f64) -> String {
+    if v > 0.0 && v < 0.1 { format!("${v:.4}") } else { format!("${v:.2}") }
+}
+
 pub fn hms(ts: f64) -> String {
     let (_, _, _, h, mi, s) = local_time(ts);
     format!("{h:02}:{mi:02}:{s:02}")
@@ -486,6 +501,13 @@ pub fn uuid4() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_and_dollars() {
+        let d: Vec<String> = [0.0, 3.0, 3.27, 59.99, 60.0, 100.5, 3605.0, 7200.0].iter().map(|x| duration(*x)).collect();
+        assert_eq!(d, ["0s", "3s", "3.2s", "59.9s", "1m", "1m 40s", "1h 5s", "2h"]);
+        assert_eq!([usd(0.0), usd(0.0036), usd(0.5), usd(12.0)], ["$0.00", "$0.0036", "$0.50", "$12.00"]);
+    }
     use serde_json::json;
 
     #[test]

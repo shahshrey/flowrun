@@ -15,6 +15,7 @@ An action is a dict (the last one repeats when calls run out):
   sleep_after: seconds after recording the outcome
   via: "py" (default: "$PY" "$FLOW_DONE" ...) | "flowrun" ("$FLOWRUN" done ..., run directly)
        | "flowrun-bash" (bash -c '"$FLOWRUN" done "$@"', exactly as an agent types it)
+  cost: print a Claude result line with this total_cost_usd (for a fake `claude` on PATH)
   barrier + parties (+ barrier_timeout, default 20): wait until N calls reached the barrier;
       not reached -> fail hard "barrier <name> not reached"
 Every call is appended to $FAKE_LOG as one JSON line:
@@ -123,6 +124,8 @@ def main() -> int:
     out = act.get("outcome", "pass")
     if out != "none":
         _done(*out.split(), via=act.get("via", "py"))
+    if "cost" in act:  # what the claude CLI prints; an empty session_id keeps the one flowrun gave
+        print(json.dumps({"type": "result", "session_id": "", "total_cost_usd": act["cost"], "result": "ok"}))
     if act.get("sleep_after"):
         time.sleep(float(act["sleep_after"]))
     return int(act.get("exit", 0))

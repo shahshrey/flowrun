@@ -4,20 +4,24 @@
 //! whole duration (other threads wait), single statements take it briefly. Prepared statements
 //! are cached on the connection.
 use crate::err::{Error, R};
-use crate::pyfmt::{dumps, head, now};
+use crate::pyfmt::{dumps, duration, head, now, usd};
 use crate::sqlite::{Conn, Val};
 use serde_json::Value as J;
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "
 create table if not exists runs (
   id text primary key, flow text not null, vars text not null, parent text,
   parent_step text, item_index integer, run_dir text not null, status text not null,
   created real not null, updated real not null, reason text default '', abort integer default 0,
-  provider text default ''
+  provider text default '',
+  time_limit real default 0, cost_limit real default 0, active real default 0, cost real default 0,
+  uncosted integer default 0, no_cost text default '', limit_hit text default ''
 );
 create table if not exists steps (
   run text not null, path text not null, status text not null, attempts integer default 0,
@@ -221,8 +225,51 @@ impl Drop for RGuard<'_> {
     }
 }
 
+/// What a run used so far, and its `[limits]` (0: none). A run's use includes the runs below it.
+#[derive(Debug, Clone, Default)]
+pub struct Usage {
+    pub abort: bool,
+    parent: Option<String>,
+    pub time_limit: f64,
+    pub cost_limit: f64,
+    /// Seconds that a runner worked on this run, over all resumes.
+    pub active: f64,
+    pub cost: f64,
+    /// Agent calls that ended without telling their cost.
+    pub uncosted: i64,
+    /// What the flow uses that never tells its cost.
+    pub no_cost: String,
+    /// Which limit stopped the run ("" while none did).
+    pub limit_hit: String,
+}
+
+/// Why a run must not go on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stop {
+    Abort,
+    /// `run` (this run or one above it) reached a limit.
+    Limit { run: String, reason: String },
+}
+
+/// The time of a run that this process executes. `active` in the database follows it.
+struct Clock {
+    before: f64,
+    start: Instant,
+    saved: Instant,
+}
+
+impl Clock {
+    fn active(&self) -> f64 {
+        self.before + self.start.elapsed().as_secs_f64()
+    }
+}
+
+/// How often the used time is saved: a crash loses no more than this.
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+
 pub struct State {
     pub db: PathBuf,
+    clocks: Mutex<HashMap<String, Clock>>,
     lock: RLock,
     conn: UnsafeCell<Option<Conn>>,
 }
@@ -238,6 +285,7 @@ impl State {
         }
         let s = State {
             db: db.to_path_buf(),
+            clocks: Mutex::default(),
             lock: RLock { m: Mutex::new((None, 0)), cv: Condvar::new() },
             conn: UnsafeCell::new(None),
         };
@@ -250,10 +298,15 @@ impl State {
                 )));
             }
             c.exec(SCHEMA)?;
-            for (table, col) in [("runs", "provider"), ("steps", "outputs")] {
+            for (table, col, kind) in [
+                ("runs", "provider", "text default ''"), ("steps", "outputs", "text default ''"),
+                ("runs", "time_limit", "real default 0"), ("runs", "cost_limit", "real default 0"),
+                ("runs", "active", "real default 0"), ("runs", "cost", "real default 0"),
+                ("runs", "uncosted", "integer default 0"), ("runs", "no_cost", "text default ''"), ("runs", "limit_hit", "text default ''"),
+            ] {
                 // a database made by 0.1.0
                 if !c.query(&format!("pragma table_info({table})"), &[])?.iter().any(|r| r[1].s() == col) {
-                    c.exec(&format!("alter table {table} add column {col} text default ''"))?;
+                    c.exec(&format!("alter table {table} add column {col} {kind}"))?;
                 }
             }
             c.exec("pragma user_version = 1")?;
@@ -427,27 +480,148 @@ impl State {
         })
     }
 
-    /// True when the run or a run above it was aborted. A SIGINT / SIGTERM to this process is
-    /// recorded here as an abort of the top-level run, so it behaves exactly like `flowrun abort`.
-    pub fn abort_requested(&self, rid: &str) -> R<bool> {
-        let mut cur = rid.to_string();
-        // iterative walk up the parent chain (bounded against a cycle)
-        for _ in 0..1000 {
-            let rows = self.q("select abort, parent from runs where id = ?", &[cur.as_str().into()])?;
-            let Some(r) = rows.first() else { return Ok(false) };
-            if r[0].i() != 0 {
-                return Ok(true);
-            }
-            match r[1].opt_s() {
-                Some(p) if !p.is_empty() => cur = p,
-                _ if crate::sys::interrupted() => {
-                    self.request_abort(&cur)?;
-                    return Ok(true);
-                }
-                _ => return Ok(false),
-            }
+    /// Why the run must stop: the run or a run above it was aborted or reached a limit; whichever
+    /// came first stays. A SIGINT / SIGTERM to this process is recorded here as an abort of the
+    /// top-level run, so it behaves exactly like `flowrun abort`. A limit that is reached is recorded
+    /// here too, and so is the used time: every running process asks this a few times per second.
+    pub fn stopping(&self, rid: &str) -> R<Option<Stop>> {
+        let chain = self.chain(rid)?;
+        if let Some((run, u)) = chain.iter().find(|(_, u)| !u.limit_hit.is_empty()) {
+            return Ok(Some(Stop::Limit { run: run.clone(), reason: u.limit_hit.clone() }));
         }
-        Ok(false)
+        if chain.iter().any(|(_, u)| u.abort) {
+            return Ok(Some(Stop::Abort));
+        }
+        if let Some((top, _)) = chain.last().filter(|_| crate::sys::interrupted()) {
+            self.request_abort(top)?;
+            return Ok(Some(Stop::Abort));
+        }
+        for (run, u) in &chain {
+            let active = self.save_time(run, u.active, u.time_limit > 0.0)?;
+            let reason = if u.time_limit > 0.0 && active >= u.time_limit {
+                format!("limits.time reached: used {} of {}", duration(active), duration(u.time_limit))
+            } else if u.cost_limit > 0.0 && u.cost >= u.cost_limit {
+                format!("limits.cost_usd reached: used {} of {}", usd(u.cost), usd(u.cost_limit))
+            } else {
+                continue;
+            };
+            self.tx(|| {
+                let n = self.w("update runs set limit_hit = ?, updated = ? where id = ? and limit_hit = '' and abort = 0",
+                               &[reason.as_str().into(), now().into(), run.as_str().into()])?;
+                if n == 1 { self.event(run, None, "limit_reached", &reason) } else { Ok(()) }
+            })?;
+            return self.stopping(rid); // another thread or an abort may have been first
+        }
+        Ok(None)
+    }
+
+    // time and cost ------------------------------------------------------
+    pub fn usage(&self, rid: &str) -> R<Option<Usage>> {
+        let rows = self.q("select abort, parent, time_limit, cost_limit, active, cost, uncosted, no_cost, limit_hit from runs where id = ?", &[rid.into()])?;
+        Ok(rows.first().map(|r| Usage {
+            abort: r[0].i() != 0,
+            parent: r[1].opt_s().filter(|p| !p.is_empty()),
+            time_limit: r[2].f(),
+            cost_limit: r[3].f(),
+            active: r[4].f(),
+            cost: r[5].f(),
+            uncosted: r[6].i(),
+            no_cost: r[7].s(),
+            limit_hit: r[8].s(),
+        }))
+    }
+
+    /// The run and every run above it (bounded against a cycle).
+    fn chain(&self, rid: &str) -> R<Vec<(String, Usage)>> {
+        let mut out = vec![];
+        let mut next = Some(rid.to_string());
+        while let Some(id) = next.take().filter(|_| out.len() < 1000) {
+            let Some(u) = self.usage(&id)? else { break };
+            next = u.parent.clone();
+            out.push((id, u));
+        }
+        Ok(out)
+    }
+
+    /// Give a run its limits, counted from what it used so far, and forget a limit that stopped it.
+    pub fn set_limits(&self, rid: &str, l: &crate::flow::Limits) -> R<()> {
+        let u = self.usage(rid)?.unwrap_or_default();
+        let from = |used: f64, limit: Option<f64>| limit.map_or(0.0, |x| used + x);
+        self.w("update runs set time_limit = ?, cost_limit = ?, limit_hit = '' where id = ?",
+               &[from(u.active, l.time).into(), from(u.cost, l.cost_usd).into(), rid.into()])?;
+        Ok(())
+    }
+
+    pub fn set_no_cost(&self, rid: &str, what: &str) -> R<()> {
+        self.w("update runs set no_cost = ? where id = ?", &[what.into(), rid.into()])?;
+        Ok(())
+    }
+
+    /// From now on, time counts for this run.
+    pub fn start_clock(&self, rid: &str) -> R<()> {
+        let before = self.usage(rid)?.map_or(0.0, |u| u.active);
+        let t = Instant::now();
+        self.clocks.lock().unwrap_or_else(|e| e.into_inner()).insert(rid.to_string(), Clock { before, start: t, saved: t });
+        Ok(())
+    }
+
+    pub fn stop_clock(&self, rid: &str) -> R<()> {
+        let c = self.clocks.lock().unwrap_or_else(|e| e.into_inner()).remove(rid);
+        match c {
+            Some(c) => self.set_active(rid, c.active()),
+            None => Ok(()),
+        }
+    }
+
+    /// The used time now; `saved` is what the database holds. Saves it when that is due.
+    fn save_time(&self, rid: &str, saved: f64, save: bool) -> R<f64> {
+        let (active, due) = match self.clocks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(rid) {
+            None => return Ok(saved),
+            Some(c) => {
+                let due = save && c.saved.elapsed() >= SAVE_EVERY;
+                if due {
+                    c.saved = Instant::now();
+                }
+                (c.active(), due)
+            }
+        };
+        if due {
+            self.set_active(rid, active)?;
+        }
+        Ok(active)
+    }
+
+    fn set_active(&self, rid: &str, active: f64) -> R<()> {
+        self.w("update runs set active = ? where id = ?", &[active.into(), rid.into()])?;
+        Ok(())
+    }
+
+    /// Record the end of an agent call, and add its cost to the run and every run above it.
+    /// `resumed`: the session that the call continued.
+    pub fn agent_exit(&self, rid: &str, path: &str, detail: &J, resumed: Option<&str>) -> R<()> {
+        self.tx(|| {
+            let (cost, uncosted) = match detail["cost_usd"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+                Some(total) => (total - self.counted(rid, resumed, total)?, 0),
+                None => (0.0, 1),
+            };
+            self.event_j(rid, Some(path), "agent_exit", detail)?;
+            for (run, _) in self.chain(rid)? {
+                self.w("update runs set cost = cost + ?, uncosted = uncosted + ? where id = ?", &[cost.into(), uncosted.into(), run.into()])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Claude reports the total of the whole session, so a resumed call repeats the cost of the
+    /// calls before it. A total below the last one means that the CLI started at zero again.
+    fn counted(&self, rid: &str, session: Option<&str>, total: f64) -> R<f64> {
+        let Some(session) = session else { return Ok(0.0) };
+        let rows = self.q("select detail from events where run = ? and kind = 'agent_exit' order by id desc", &[rid.into()])?;
+        let last = rows.iter()
+            .filter_map(|r| serde_json::from_str::<J>(&r[0].s()).ok())
+            .filter(|d| d["session"].as_str() == Some(session))
+            .find_map(|d| d["cost_usd"].as_f64().filter(|c| *c > 0.0));
+        Ok(last.filter(|c| *c <= total).unwrap_or(0.0))
     }
 
     pub fn list_runs(&self, limit: i64) -> R<Vec<RunRow>> {
@@ -620,6 +794,26 @@ mod tests {
         Conn::open(&db).unwrap().exec("create table runs (id text primary key)").unwrap();
         let err = State::open(&db).err().expect("must refuse").to_string();
         assert!(err.contains("incompatible flowrun version"), "{err}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_database_without_limits_is_upgraded() {
+        let d = std::env::temp_dir().join(format!("flowrun-st-{}", crate::pyfmt::rand_u64()));
+        std::fs::create_dir_all(&d).unwrap();
+        let db = d.join("flowrun.db");
+        let old = Conn::open(&db).unwrap();
+        old.exec("create table runs (id text primary key, flow text not null, vars text not null, parent text, parent_step text, item_index integer, run_dir text not null, status text not null, created real not null, updated real not null, reason text default '', abort integer default 0)").unwrap();
+        old.exec("insert into runs (id, flow, vars, run_dir, status, created, updated) values ('r', 'f', '{}', 'd', 'failed', 1, 2)").unwrap();
+        drop(old);
+        let st = State::open(&db).unwrap();
+        assert!(st.stopping("r").unwrap().is_none());
+        st.agent_exit("r", "a", &serde_json::json!({"cost_usd": 0.5}), None).unwrap();
+        st.agent_exit("r", "a", &serde_json::json!({"cost_usd": null}), None).unwrap();
+        let u = st.usage("r").unwrap().unwrap();
+        assert_eq!((u.time_limit, u.cost_limit, u.active, u.cost, u.uncosted, u.no_cost.as_str()), (0.0, 0.0, 0.0, 0.5, 1, ""));
+        drop(State::open(&db).unwrap()); // and opening it again is fine
+        st.close();
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -9,6 +9,7 @@ An action is a dict:
   exit:     process exit code (default 0)
   sleep:    seconds to sleep before acting
   sleep_after: seconds to sleep after recording the outcome (a pass that then times out)
+  cost:     print a Claude result line with this total_cost_usd (for a fake `claude` on PATH)
   barrier:  name; with parties = N, wait until N calls reached the same barrier (files next to
             $FAKE_LOG). Not reached within barrier_timeout (default 20s) -> fail hard
             "barrier <name> not reached" (proves steps ran concurrently, deterministically)
@@ -119,6 +120,8 @@ def main() -> int:
     if out != "none":
         subprocess.run([os.environ["PY"], os.environ["FLOW_DONE"], *out.split()], check=True,
                        capture_output=True)
+    if "cost" in act:  # what the claude CLI prints; an empty session_id keeps the one flowrun gave
+        print(json.dumps({"type": "result", "session_id": "", "total_cost_usd": act["cost"], "result": "ok"}))
     if act.get("sleep_after"):
         time.sleep(float(act["sleep_after"]))
     return int(act.get("exit", 0))

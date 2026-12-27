@@ -10,7 +10,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value as T};
 
-const TOP_KEYS: &[&str] = &["flow", "description", "context_file", "vars", "steps"];
+const TOP_KEYS: &[&str] = &["flow", "description", "context_file", "limits", "vars", "steps"];
+const LIMIT_KEYS: &[&str] = &["time", "cost_usd"];
 const STEP_KEYS: &[&str] = &[
     "id", "title", "after", "agent", "thread", "prompt", "prompt_file",
     "group", "on_fail", "finally",
@@ -388,9 +389,34 @@ impl Step {
     }
 }
 
+/// `[limits]`: how much active time (seconds) and money a whole run may use.
+#[derive(Debug, Clone, Default)]
+pub struct Limits {
+    pub time: Option<f64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl Limits {
+    fn parse(v: &T, w: &str) -> R<Limits> {
+        let t = as_table(w, v)?;
+        keys(w, t, LIMIT_KEYS)?;
+        let positive = |x: &f64| x.is_finite() && *x > 0.0;
+        let time = t.get("time").map(|v| match parse_duration(Some(v), 0.0)? {
+            x if positive(&x) => Ok(x),
+            _ => ferr(format!("{w}: time must be more than 0, got {}", trepr(v))),
+        });
+        let cost_usd = t.get("cost_usd").map(|v| match v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(positive) {
+            Some(x) => Ok(x),
+            None => ferr(format!("{w}: cost_usd must be a number of dollars more than 0, got {}", trepr(v))),
+        });
+        Ok(Limits { time: time.transpose()?, cost_usd: cost_usd.transpose()? })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Flow {
     pub name: String,
+    pub limits: Limits,
     pub description: String,
     #[allow(dead_code)]
     pub vars: Vec<(String, String)>,
@@ -1106,6 +1132,7 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
         _ => crate::pyfmt::stem_of(&fname).to_string(),
     };
     keys(&name, &raw, TOP_KEYS)?;
+    let limits = raw.get("limits").map(|v| Limits::parse(v, &format!("{name} limits"))).transpose()?.unwrap_or_default();
     let vals = resolve_vars(&raw, given, builtins, &name)?;
     let values: HashMap<String, String> = vals.iter().cloned().collect();
     let flow_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -1159,7 +1186,7 @@ pub fn load_with_prompts(path: &Path, given: &[(String, String)], builtins: &[(S
     graph_checks(&steps, &name, agents)?;
     check_refs(&steps, &name, &Scope::new())?;
     let description = sub(&raw.get("description").map(tstr).unwrap_or_default(), &values, &name)?;
-    Ok(Flow { name, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
+    Ok(Flow { name, limits, description, vars: vals, steps, path: path.to_path_buf(), prompt_files })
 }
 
 #[cfg(test)]
@@ -1351,6 +1378,33 @@ agent = "worker"
         assert!(err_of(&ae.replace("EXTRA", "allow_empty = \"yes\""), &[]).contains("for_each.allow_empty must be true or false, got 'yes'"));
         assert!(err_of(&ae.replace("EXTRA", "allow_empty = true\ncount = \"2\""), &[]).contains("for_each.allow_empty cannot be combined with for_each.count"));
         assert!(err_of("flow = \"f\"\n[[steps]]\nid = \"a\"\ntimeout = \"5x\"\nagent = \"worker\"\n", &[]).contains("bad duration '5x'"));
+    }
+
+    #[test]
+    fn bad_limits_are_load_errors() {
+        let lf = "flow = \"f\"\nLIMITS\n[[steps]]\nid = \"a\"\nagent = \"worker\"\n";
+        let of = |t: &str| try_load(&lf.replace("LIMITS", t), &[]).map(|f| (f.limits.time, f.limits.cost_usd)).unwrap();
+        assert_eq!(of("[limits]\ntime = \"2h\"\ncost_usd = 5.0"), (Some(7200.0), Some(5.0)));
+        assert_eq!(of("[limits]\ncost_usd = 5"), (None, Some(5.0)));
+        assert_eq!(of("[limits]\ntime = 90"), (Some(90.0), None));
+        assert_eq!(of(""), (None, None));
+        for (bad, msg) in [
+            ("[limits]\nhours = 2", "f limits: unknown key(s) ['hours']; allowed ['cost_usd', 'time']"),
+            ("limits = 5", "f limits: must be a table"),
+            ("[limits]\ntime = \"2 days\"", "bad duration '2 days'"),
+            ("[limits]\ntime = \"0s\"", "f limits: time must be more than 0, got '0s'"),
+            ("[limits]\ntime = \"\"", "time must be more than 0"),
+            ("[limits]\ntime = -5", "time must be more than 0"),
+            ("[limits]\ntime = inf", "time must be more than 0"),
+            ("[limits]\ncost_usd = 0", "f limits: cost_usd must be a number of dollars more than 0, got 0"),
+            ("[limits]\ncost_usd = -1.5", "cost_usd must be"),
+            ("[limits]\ncost_usd = nan", "cost_usd must be"),
+            ("[limits]\ncost_usd = \"5\"", "cost_usd must be"),
+            ("[limits]\ncost_usd = true", "cost_usd must be"),
+        ] {
+            let m = err_of(&lf.replace("LIMITS", bad), &[]);
+            assert!(m.contains(msg), "{m} !~ {msg}");
+        }
     }
 
     #[test]

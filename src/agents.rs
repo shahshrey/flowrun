@@ -21,6 +21,11 @@ pub const PROVIDERS: &[&str] = &["claude", "codex", "copilot", "command"];
 pub const MAX_ARG_PROMPT: usize = 24_000;
 pub const KILL_WAIT: f64 = 10.0;
 
+/// Only the Claude CLI tells what a call cost.
+pub fn reports_cost(provider: &str) -> bool {
+    provider == "claude"
+}
+
 /// Validate that a provider name is supported.
 pub fn check_provider_policy(provider: &str, _environ: Option<&HashMap<String, String>>) -> R<()> {
     if !PROVIDERS.contains(&provider) {
