@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-- Fixed: on Linux and macOS, an agent or command kept running when flowrun itself was killed (`kill -9`, out of memory), and `resume` started the same step again beside it. `resume` now first ends what is left of the earlier step, with everything it started. This also covers work in a process group of its own that outlived Ctrl-C, `abort` or a time limit. If it cannot end it, or cannot be sure that flowrun started it, it starts nothing, names the processes and exits with code 4.
+- Fixed: on Linux and macOS, an agent or command kept running when flowrun itself was killed (`kill -9`, out of memory), and `resume` started the same step again beside it. `resume` now first ends what was still running. Work that a step left in a process group or session of its own, also after Ctrl-C, `abort` or a time limit, ends before a resumed run starts that step again. If it cannot end it, or cannot be sure that flowrun started it, it starts nothing, names the processes and exits with code 4.
 - Fixed: when `claude`, `codex` or `copilot` was not installed, the first run ended with `engine error: [Errno 2] No such file or directory`. The error now names the missing tool, how to install it and `--provider` for another one. `start` finds this out before it creates a run if an agent step that starts first needs the tool. A missing program of a command step, a check or your own agent command is named too.
 - Fixed: without the SQLite library, `start` named the files of every system. It now names only the one for your system and, on Debian, Ubuntu and systems based on them, the command that installs it.
+- `flowrun init` also creates a reviewer and `review-loop`, a small flow whose next step starts only after the reviewer approved the work. Before, the README's own review example failed after `init` with `unknown agent 'reviewer'`.
+- When a run passes, `start` and `resume` end with the files that its steps left in the run directory (for a batch, also those of its items).
+- Fixed: the README's `flowrun.toml` example did not work in a new project. It named a file that `init` does not create, and it switched to Codex.
 
 ## 0.2.0
 

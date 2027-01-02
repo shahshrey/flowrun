@@ -14,6 +14,7 @@ It never opens flow-runs/flowrun.db (no SQLite schema contract).
 
 Output contracts relied on :
   start        prints a line "run <run id>  dir <run dir>"; --detach also prints "detached pid <N>"
+               after a pass, start and resume end with "Files from this run:" and one "  <path>" per file
   status <id>  first line: "<id>  <flow>  <status>  <reason>"; one line per step:
                "  <path> <status> [attempts=N] <reason>"; one per for_each item:
                "  item <n>: <child id>  <status>  <reason>"
@@ -32,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -916,6 +918,260 @@ class Starter(Base):
             self.assertEqual(live, [], str(f))
 
 
+def readme_blocks() -> dict[str, list[str]]:
+    """The code blocks of the README by the title of their section."""
+    out: dict[str, list[str]] = {}
+    title, block = "", None
+    for l in (ROOT / "README.md").read_text(encoding="utf-8").splitlines():
+        if l.startswith("```"):
+            if block is None:
+                block = []
+            else:
+                out.setdefault(title, []).append("\n".join(block) + "\n")
+                block = None
+        elif block is not None:
+            block.append(l)
+        elif l.startswith("#"):
+            title = l.lstrip("# ")
+    return out
+
+
+README = readme_blocks()
+REVIEW_LOOP = "Flow format (`flows/<name>.toml`)"
+CONFIG = "Per-home config: `flowrun.toml`"
+
+
+class FreshProject(Base):
+    """What `flowrun init` creates, and every example of the README, in a project fresh from `init`."""
+
+    WROTE = {"write-greeting": [{"write": {"work/hello.md": "Hello Ada. Welcome!\n"}}],
+             "write": [{"write": {"explainer.md": "DRAFT\n"}}], "summarize": [{"write": {"summary.md": "SUMMARY\n"}}]}
+
+    def setUp(self):
+        super().setUp()
+        for k in ("FLOW_HOME", "FLOW_FLOWS_DIR", "FLOW_AGENTS_DIR", "FLOW_RUNS_ROOT"):
+            del self.env[k]
+        self.top = self.home
+        self.plan(self.WROTE)
+        p = self.cli("init", "my-project")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.enter("my-project")
+
+    def enter(self, d: str) -> None:
+        """Later commands run in this directory, like after `cd`."""
+        self.home = (self.home / d).resolve()
+        self.runs = self.home / "flow-runs"
+
+    def tearDown(self):
+        self.home = self.top
+        super().tearDown()
+
+    def files(self, p) -> list[str]:
+        """The files that `start` or `resume` names at its end."""
+        self.assertIn("Files from this run:\n", p.stdout)
+        return [l.strip() for l in p.stdout.split("Files from this run:\n")[1].splitlines()]
+
+    def add(self, rel: str, text: str) -> None:
+        with (self.home / rel).open("a", encoding="utf-8") as f:
+            f.write("\n" + text)
+
+    # ---------------------------------------------------------------- what init creates
+    def test_hello(self):
+        p = self.start("hello", "r")
+        self.assertEqual(len(self.calls()), 1, "the quickest proof of a working setup is one agent call")
+        self.assertIn("$RUN_DIR/work/hello.md", self.calls()[0]["prompt"])
+        self.assertEqual(self.files(p), [str(self.runs / "r" / "work" / "hello.md")])
+
+    def test_the_next_step_waits_for_the_reviewer(self):
+        self.plan({**self.WROTE, "write.check": [{"outcome": "fail hard NAME-THE-MOON"}, {}]})
+        p = self.start("review-loop", "r", "--var", "topic=tides")
+        calls = self.calls()
+        self.assertEqual([c["step"] for c in calls], ["write", "write.check", "write", "write.check", "summarize"])
+        first, review, second, _, after = calls
+        self.assertIn("explainer on tides to $RUN_DIR/explainer.md", first["prompt"])
+        self.assertIn("# Reviewer", review["prompt"])
+        self.assertIn("Is $RUN_DIR/explainer.md accurate", review["prompt"])
+        self.assertNotEqual(review["session"], first["session"])
+        self.assertIn("NAME-THE-MOON", second["prompt"])
+        self.assertEqual((second["session"], second["resume"]), (first["session"], True))
+        self.assertIn("Sum up $RUN_DIR/explainer.md", after["prompt"])
+        self.assertIn("$RUN_DIR/summary.md", after["prompt"])
+        self.assertEqual(self.files(p), [str(self.runs / "r" / f) for f in ("explainer.md", "summary.md")])
+
+    def test_the_next_step_never_starts_without_approval(self):
+        self.plan({**self.WROTE, "write.check": [{"outcome": "fail hard no"}]})
+        p = self.start("review-loop", "r", "--var", "topic=tides", expect=1)
+        self.assertEqual([c["step"] for c in self.calls()], ["write", "write.check"] * 3)
+        self.assertEqual(self.final("r")["by"]["summarize"]["status"], "skipped")
+        self.assertNotIn("Files from this run", p.stdout)
+
+    def test_init_names_flows_that_work_and_keeps_existing_files(self):
+        out = self.cli("init").stdout
+        self.assertIn("(0 file(s) created)", out)
+        self.assertNotIn("[agents.reviewer]", out)
+        commands = [l.split("  ")[0].split() for l in out.replace("\n  flowrun ", "\n@").splitlines() if l.startswith("@")]
+        self.assertEqual([c[1] for c in commands], ["hello", "review-loop"])
+        for c in commands:
+            p = self.cli(c[0].lstrip("@"), *c[1:])
+            self.assertEqual(p.returncode, 0, p.out)
+        agents = self.home / "agents" / "agents.toml"
+        agents.write_text("[agents.writer]\n", encoding="utf-8")  # a project from before init had a reviewer
+        (self.home / "flows" / "review-loop.toml").unlink()
+        out = self.cli("init").stdout
+        self.assertEqual(agents.read_text(encoding="utf-8"), "[agents.writer]\n")
+        self.assertIn("review-loop needs this line in it: [agents.reviewer]", out)
+        self.add("agents/agents.toml", "[agents.reviewer]\n")
+        self.start("review-loop", "r", "--var", "topic=tides")
+
+    def test_the_files_of_a_run(self):
+        """Only what the steps left: not flowrun's own files, no hidden ones, and not too many."""
+        self.plan({"*": {"write": {".hidden": "x", "work/.cache/x": "x", "notes/a.md": "x", "run.json": "{}"}}})
+        for p in (self.start("hello", "a"), self.cli("resume", "a")):
+            self.assertEqual(self.files(p), [str(self.runs / "a" / "notes") + os.sep, str(self.runs / "a" / "run.json")])
+        self.plan({"*": {"write": {f"{i:02}.md": "x" for i in range(12)}}})
+        files = self.files(self.start("hello", "b"))
+        self.assertEqual((len(files), files[9:]), (11, [str(self.runs / "b" / "09.md"), "and 2 more: flowrun status b shows the directory and the items"]))
+        self.plan({})
+        self.assertNotIn("Files from this run", self.start("hello", "c").stdout)
+        # $RUN_DIR/outputs also holds what flowrun stores for [steps.outputs]
+        self.add("flows/hello.toml", '[steps.outputs]\nn = "number"\n')
+        self.plan({"*": {"write": {"outputs/write-greeting.json": '{"n": 1}', "outputs/report.md": "x"}}})
+        self.assertEqual(self.files(self.start("hello", "d")), [str(self.runs / "d" / "outputs" / "report.md")])
+
+    def test_the_files_of_a_batch(self):
+        """The results are in the runs of the items; an item that failed has none."""
+        (self.home / "flows" / "each.toml").write_text(textwrap.dedent("""
+            flow = "each"
+            [[steps]]
+            id = "all"
+            [steps.for_each]
+            flow = "review-loop"
+            items = "{{home}}/topics.json"
+            item_vars = { topic = "{item}" }
+            parallel = 1
+        """), encoding="utf-8")
+        (self.home / "topics.json").write_text('["tides", "rain"]', encoding="utf-8")
+        self.assertEqual(self.files(self.start("each", "e")),
+                         [str(self.runs / f"e.{i}" / f) for i in (1, 2) for f in ("explainer.md", "summary.md")])
+        self.plan({**self.WROTE, "summarize": [{"barrier": "both", "parties": 2, "barrier_timeout": 0, "write": {"summary.md": "S"}}]})
+        self.assertEqual(self.files(self.start("each", "f")), [str(self.runs / "f.2" / f) for f in ("explainer.md", "summary.md")])
+
+    # ---------------------------------------------------------------- the README
+    def test_every_readme_block_is_tested(self):
+        """A new example needs a test here. Install downloads a release, and CI runs the commands of Tests."""
+        self.assertEqual({k: len(v) for k, v in README.items() if k not in ("Install", "Tests")},
+                         {"Quick start": 1, "Examples": 1, REVIEW_LOOP: 1, "Limits for a whole run": 1, "Decision models": 1,
+                          "CLI": 1, CONFIG: 1, 'The done command (`"$FLOWRUN" done pass`)': 1})
+
+    def test_readme_quick_start(self):
+        self.home = self.top
+        shutil.rmtree(self.home / "my-project")
+        seen = []
+        for line in README["Quick start"][0].splitlines():
+            cmd = shlex.split(line, comments=True)
+            if cmd[0] == "cd":
+                self.enter(cmd[1])
+                continue
+            self.assertEqual(cmd[0], "flowrun")
+            p = self.cli(*cmd[1:])
+            self.assertEqual(p.returncode, 0, f"{line}\n{p.out}")
+            seen.append(cmd[1])
+        self.assertEqual(seen, ["init", "show", "start", "status"])
+        self.assertIn("greeting for Ada", self.calls("write-greeting")[0]["prompt"])
+        self.assertIn(" passed ", p.stdout)
+
+    def test_readme_example_flows(self):
+        """These are the flows of the repository, not of a fresh project."""
+        self.home = ROOT
+        env = {"FLOW_RUNS_ROOT": str(self.top / "runs")}
+        notes = {"{RUN_DIR}/../batch/notes/" + f"n{i}.md": "word " * 30 for i in range(3)}
+        self.plan({**self.WROTE, "write-greeting": [{"write": {"work/hello.md": "one two three four five"}}],
+                   "plan": [{"write": {"items.json": json.dumps({"items": [{"slug": f"n{i}", "topic": "t"} for i in range(3)]})}}],
+                   "write": [{"write": {"explainer.md": "DRAFT", **notes}}]})
+        names = []
+        for line in README["Examples"][0].splitlines():
+            exe, cmd, name, *rest = shlex.split(line, comments=True)
+            self.assertEqual((exe, cmd), ("target/release/flowrun", "show"))
+            for p in (self.cli("show", name, *rest, env=env), self.cli("start", name, *rest, "--run-id", name, env=env)):
+                self.assertEqual(p.returncode, 0, f"{line}\n{p.out}")
+            names.append(name)
+        self.assertEqual(names, ["hello", "review-loop", "batch"])
+
+    def test_readme_review_loop(self):
+        """Saved as the README says, it runs; and it is the flow that init created."""
+        f = self.home / "flows" / "review-loop.toml"
+        created = f.read_text(encoding="utf-8") if f.exists() else None
+        f.write_text(README[REVIEW_LOOP][0], encoding="utf-8")
+        self.start("review-loop", "r", "--var", "topic=tides")
+        command = re.search(r"Run it with `flowrun (start [^`]*)`", (ROOT / "README.md").read_text(encoding="utf-8")).group(1)
+        p = self.cli(*command.split())
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(len(self.calls("write.check")), 2)
+        self.assertEqual(created, README[REVIEW_LOOP][0])
+
+    def test_readme_limits(self):
+        self.add("flows/hello.toml", README["Limits for a whole run"][0])
+        self.assertIn("limits: time 2h, cost $5.00", self.cli("show", "hello").stdout)
+        self.start("hello", "r")
+
+    def test_readme_decision_model(self):
+        """The script is the reader's own; this one answers with the line that the README shows."""
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        answer = re.search(r'`(\{"value".*?\})`', text).group(1)
+        want = json.loads(re.search(r'`(\{"question".*?\})`', text).group(1))
+        self.add("agents/agents.toml", README["Decision models"][0])
+        (self.home / "scripts").mkdir()
+        (self.home / "scripts" / "decide.py").write_text(
+            f"import json, sys\nassert list(json.load(sys.stdin)) == {list(want)}\nprint({answer!r})\n", encoding="utf-8")
+        self.add("flows/hello.toml", '[steps.check]\nquestion = "Is it a greeting?"\ninput = "work/hello.md"\n')
+        self.start("hello", "r")
+        self.assertIn(json.loads(answer)["probability"], [json.loads(l.split(None, 3)[3])["probability"] for l in
+                      self.cli("events", "r").stdout.splitlines() if "probability" in l])
+
+    def test_readme_cli(self):
+        """Each line without its [options], then with them (the first one of a choice)."""
+        names = []
+        self.start("hello", "r")
+        for line in README["CLI"][0].splitlines():
+            line = re.sub(r"--provider [^\s\]]+", "--provider command", line.removeprefix("flowrun "))
+            cmd = line.split()[0]
+            names.append(cmd)
+            if cmd == "done":  # only inside a step: see test_readme_done
+                continue
+            full = re.sub(r"\[((?:<[^>]*>|[^\]])*)\]", lambda m: m[1].split(" | ")[0], line)
+            for form in (re.sub(r"\[[^\]]*\]", "", line), full):
+                for a, b in (("<run id>", "r"), ("<dir>", "other"), ("<step>", "write-greeting"), ("ID", "by-id")):
+                    form = form.replace(a, b)
+                with self.subTest(form):
+                    p = self.cli(*form.split())
+                    self.assertEqual(p.returncode, 0, p.out)
+                    if "--detach" in form:
+                        self.detached_pid(p)
+                        self.assertEqual(self.wait_run("by-id" if cmd == "start" else "r"), "passed")
+        self.assertEqual(names, ["init", "show", "start", "resume", "status", "logs", "abort", "events", "done"])
+
+    def test_readme_done(self):
+        lines = [shlex.split(l, comments=True) for l in README['The done command (`"$FLOWRUN" done pass`)'][0].splitlines()]
+        self.assertEqual([l[:3] for l in lines], [["$FLOWRUN", "done", x] for x in ("pass", "retry", "fail")])
+        for i, (_, _, *args) in enumerate(lines):
+            self.plan({"*": {"outcome": " ".join(args), "via": "flowrun"}})
+            self.start("hello", f"r{i}", expect=0 if args == ["pass"] else 1)
+            self.assertEqual(self.final(f"r{i}")["by"]["write-greeting"]["failure_class"], ["", "transient", "hard"][i])
+
+    def test_readme_home_config(self):
+        """Pasted as it is, and with the lines that the reader has to complete."""
+        f = self.home / "flowrun.toml"
+        fake = "".join(f"{k} = {json.dumps(self.env[k])}\n" for k in ("FAKE_SCRIPT", "FAKE_LOG"))
+        self.assertTrue(README[CONFIG][0].rstrip().splitlines()[-1].startswith("PROJECT_HOME"), "[env] is the last table")
+        f.write_text(README[CONFIG][0] + fake, encoding="utf-8")
+        self.assertEqual(self.cli("show", "hello", env={"FLOW_PROVIDER": None}).returncode, 0)
+        self.start("hello", "r")
+        (self.home / "agents" / "PROTOCOL.md").write_text("MY-PROTOCOL", encoding="utf-8")
+        f.write_text(re.sub(r"(?m)^# (?=\w+ = )", "", README[CONFIG][0]), encoding="utf-8")
+        p = self.cli("show", "hello", env={"FLOW_PROVIDER": None})
+        self.assertEqual(p.returncode, 0, p.out)
+
+
 # ===================================================================== programs that are missing
 class MissingPrograms(Base):
     """No agent CLI is on PATH here, so none can start."""
@@ -1682,6 +1938,50 @@ class AbortResume(Base):
         if os.name != "nt":  # there, the server ends with the command's Job Object
             self.assertEqual((run / "first.txt").read_text(), "alive", "the check still needs the server")
         self.assertEqual((run / "second.txt").read_text(), "ended", "the command ran beside what its first try left")
+
+    def test_resumed_loop_ends_old_work_before_the_next_pass(self):
+        """Step a passed and left work in its own session. flowrun dies in step b, and after the resume
+        the loop's check asks for another pass, which starts a again."""
+        once = self.pyscript("once", """
+            import os, subprocess, sys, time
+            f = os.path.join(os.environ["RUN_DIR"], sys.argv[1])
+            again = os.path.exists(f + ".started")
+            open(f + ".started", "w").close()
+            if sys.argv[1] == "a" and again:
+                open(f, "a").write("second\\n")
+                time.sleep(12)
+            elif sys.argv[1] == "a":
+                code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+                subprocess.Popen([sys.executable, "-c", code, f], start_new_session=True)
+            elif sys.argv[1] == "b" and not again:
+                time.sleep(60)
+            elif sys.argv[1] == "check" and not again:
+                sys.exit(1)
+        """)
+        self.flow("lp", f"""
+            flow = "lp"
+            [[steps]]
+            id = "loop"
+            [steps.check]
+            command = ["{once}", "check"]
+            max_attempts = 2
+            [[steps.loop]]
+            id = "a"
+            [steps.loop.run]
+            command = ["{once}", "a"]
+            [[steps.loop]]
+            id = "b"
+            after = ["a"]
+            [steps.loop.run]
+            command = ["{once}", "b"]
+        """)
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("lp", "r", "--detach"))
+        self.wait_for(lambda: (run / "b.started").exists(), 30, "step b started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual((run / "a").read_text(encoding="utf-8").split(), ["second"])
 
     def test_resume_of_finished_run_reruns_nothing(self):
         self.flow("s", f"""

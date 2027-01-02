@@ -359,9 +359,11 @@ fn cmd_init(dir: Option<&str>) -> Result<i32, Error> {
     };
     let files: &[(&str, &str)] = &[
         ("flowrun.toml", "# flowrun project config\nflows_dir = \"flows\"\nagents_dir = \"agents\"\nruns_root = \"flow-runs\"\n"),
-        ("agents/agents.toml", "[default]\nprovider = \"claude\"\nmax_parallel = 2\ntimeout_s = 1800\n\n# Without a model, each CLI uses its own default. To pin one:\n# [providers.claude]\n# model = \"<model id>\"\n# effort = \"high\"\n\n[agents.writer]\nmax_parallel = 2\n"),
+        ("agents/agents.toml", "[default]\nprovider = \"claude\"\nmax_parallel = 2\ntimeout_s = 1800\n\n# Without a model, each CLI uses its own default. To pin one:\n# [providers.claude]\n# model = \"<model id>\"\n# effort = \"high\"\n\n[agents.writer]\nmax_parallel = 2\n\n[agents.reviewer]\n"),
         ("agents/writer.md", "# Writer\n\nYou write clear, concise plain-language text and follow the step prompt exactly.\n"),
+        ("agents/reviewer.md", include_str!("../agents/reviewer.md")),
         ("flows/hello.toml", "flow = \"hello\"\ndescription = \"Write a short greeting for {{name}}\"\n\n[vars]\nname = \"world\"\n\n[[steps]]\nid = \"write-greeting\"\ntitle = \"Write a greeting for {{name}}\"\nagent = \"writer\"\nprompt = \"\"\"\nWrite a two-sentence greeting for {{name}} to $RUN_DIR/work/hello.md.\n\"\"\"\n"),
+        ("flows/review-loop.toml", include_str!("../flows/review-loop.toml")),
     ];
     let mut created = 0usize;
     for (rel, content) in files {
@@ -377,8 +379,55 @@ fn cmd_init(dir: Option<&str>) -> Result<i32, Error> {
         out(&format!("created: {}", pstr(&p)));
         created += 1;
     }
-    out(&format!("\nInitialized flowrun workspace ({created} file(s) created). Try: flowrun show hello"));
+    out(&format!("\nInitialized flowrun workspace ({created} file(s) created). Next, in that folder:\n\
+        \x20 flowrun start hello                          one short agent call: does the setup work?\n\
+        \x20 flowrun start review-loop --var topic=tides  a reviewer must approve the draft before the next step starts"));
+    if !std::fs::read_to_string(root.join("agents/agents.toml")).unwrap_or_default().contains("[agents.reviewer]") {
+        out("\nYour agents/agents.toml was kept. review-loop needs this line in it: [agents.reviewer]");
+    }
     Ok(0)
+}
+
+/// Run it; after a pass, say where the result is.
+fn execute(e: &Engine, rid: &str) -> Result<i32, Error> {
+    if e.execute(rid)? != "passed" {
+        return Ok(1);
+    }
+    const MAX: usize = 10;
+    let found = step_files(e.state()?, rid).unwrap_or_default();
+    if !found.is_empty() {
+        out("Files from this run:");
+    }
+    for f in found.iter().take(MAX) {
+        out(&format!("  {f}"));
+    }
+    if found.len() > MAX {
+        out(&format!("  and {} more: flowrun status {rid} shows the directory and the items", found.len() - MAX));
+    }
+    Ok(0)
+}
+
+/// What the steps left in the run directory and its `work` and `outputs` directories, without flowrun's
+/// own files, and the same for each for_each item that passed.
+fn step_files(st: &state::State, rid: &str) -> Result<Vec<String>, Error> {
+    let Some(r) = st.run(rid)? else { return Ok(vec![]) };
+    let run_dir = Path::new(&r.run_dir);
+    let own = ["flow.toml", "vars.json", "prompts.json", "flow_status.json", "logs", "outcomes", "outputs", "work"].map(String::from);
+    let reported: Vec<String> = st.steps(rid)?.iter().map(|s| format!("{}.json", pyfmt::safe_name(&s.path))).collect();
+    let mut found: Vec<String> = vec![];
+    for (dir, own) in [(run_dir.to_path_buf(), &own[..]), (run_dir.join("work"), &[]), (run_dir.join("outputs"), &reported[..])] {
+        let mut names: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+            .map(|x| (x.file_name().to_string_lossy().into_owned(), x.path().is_dir()))
+            .filter(|(n, _)| !n.starts_with('.') && !own.contains(n))
+            .map(|(n, is_dir)| format!("{n}{}", if is_dir { std::path::MAIN_SEPARATOR_STR } else { "" }))
+            .collect();
+        names.sort();
+        found.extend(names.iter().map(|n| pstr(&dir.join(n))));
+    }
+    for c in st.children_of(rid)?.iter().filter(|c| c.status == "passed") {
+        found.extend(step_files(st, &c.id)?);
+    }
+    Ok(found)
 }
 
 fn cmd_logs(st: &state::State, rid: &str, step_filter: Option<&str>, follow: bool) -> Result<i32, Error> {
@@ -700,7 +749,7 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
                 out(&format!("runner log {}", pstr(&log)));
                 return Ok(0);
             }
-            Ok(if e.execute(&rid)? == "passed" { 0 } else { 1 })
+            execute(&e, &rid)
         }
         "resume" | "_exec" => {
             let rid = a.pos[0].clone();
@@ -746,7 +795,7 @@ fn run(argv: Vec<String>) -> Result<i32, Error> {
                     return Ok(0);
                 }
             }
-            Ok(if e.execute(&rid)? == "passed" { 0 } else { 1 })
+            execute(&e, &rid)
         }
         _ => Ok(0),
     }
