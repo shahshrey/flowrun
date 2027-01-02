@@ -85,8 +85,8 @@ binary itself, `"$FLOWRUN" done pass` (see below).
 
 ## Examples
 
-`flows/` holds `hello`, `review-loop` and `batch` (+ `batch-item`), with roles in `agents/`
-and helper scripts in `checks/` and `scripts/`:
+In a clone of this repository, `flows/` holds `hello`, `review-loop` and `batch` (+ `batch-item`), with
+roles in `agents/` and helper scripts in `checks/` and `scripts/`. After `cargo build --release`:
 
 ```bash
 target/release/flowrun show hello
@@ -236,7 +236,7 @@ Step status: `pending`, `running`, `passed`, `soft_failed`, `failed`, `skipped`,
 
 `resume` continues an interrupted run where it stopped. It does not repeat failed steps.
 
-When a run passes, `start` and `resume` end with the files that its steps left in the run directory.
+When a run passes, `start` and `resume` end with the files that its steps left in the run directory (for a batch, also those of its items).
 
 Environment variables:
 - `FLOW_HOME`, `FLOW_CONFIG`, `FLOW_FLOWS_DIR`, `FLOW_AGENTS_DIR`, `FLOW_RUNS_ROOT`, `FLOW_PROVIDER`,
@@ -262,10 +262,10 @@ Optional `<FLOW_HOME>/flowrun.toml` (or `FLOW_CONFIG`):
 flows_dir = "flows"              # relative to FLOW_HOME; FLOW_FLOWS_DIR still wins
 agents_dir = "agents"            # FLOW_AGENTS_DIR still wins
 runs_root = "flow-runs"          # FLOW_RUNS_ROOT still wins
-provider = "codex"               # see the provider precedence above
 max_parallel = 4                 # agents and decisions at the same time, over all steps
 clear_env = ["GITHUB_TOKEN"]     # removed from every step's inherited env
-# These three depend on your system or on a file that you write:
+# These depend on your system, or on a file that you write:
+# provider = "codex"             # see the provider precedence above
 # python = "/usr/bin/python3"    # $PY / {{py}}; FLOW_PYTHON still wins
 # protocol_file = "agents/PROTOCOL.md"  # your own file instead of the "How this step works" text
 # inherit_env = ["PATH", "HOME"] # pass only these inherited variables to steps

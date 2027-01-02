@@ -391,35 +391,41 @@ fn execute(e: &Engine, rid: &str) -> Result<i32, Error> {
     if e.execute(rid)? != "passed" {
         return Ok(1);
     }
-    if let Ok(Some(r)) = e.state()?.run(rid) {
-        print_files(Path::new(&r.run_dir));
-    }
-    Ok(0)
-}
-
-/// What the steps left in the run directory and in its `work` directory, without flowrun's own files.
-fn print_files(run_dir: &Path) {
-    const OWN: &[&str] = &["flow.toml", "vars.json", "prompts.json", "flow_status.json", "logs", "outcomes", "outputs", "work"];
     const MAX: usize = 10;
-    let mut found: Vec<String> = vec![];
-    for (dir, own) in [(run_dir.to_path_buf(), OWN), (run_dir.join("work"), &[])] {
-        let mut names: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
-            .map(|x| format!("{}{}", x.file_name().to_string_lossy(), if x.path().is_dir() { std::path::MAIN_SEPARATOR_STR } else { "" }))
-            .filter(|n| !n.starts_with('.') && !own.contains(&n.trim_end_matches(std::path::MAIN_SEPARATOR)))
-            .collect();
-        names.sort();
-        found.extend(names.iter().map(|n| pstr(&dir.join(n))));
+    let found = step_files(e.state()?, rid).unwrap_or_default();
+    if !found.is_empty() {
+        out("Files from this run:");
     }
-    if found.is_empty() {
-        return;
-    }
-    out("Files from this run:");
     for f in found.iter().take(MAX) {
         out(&format!("  {f}"));
     }
     if found.len() > MAX {
-        out(&format!("  and {} more in {}", found.len() - MAX, pstr(run_dir)));
+        out(&format!("  and {} more: flowrun status {rid} shows the directory and the items", found.len() - MAX));
     }
+    Ok(0)
+}
+
+/// What the steps left in the run directory and its `work` and `outputs` directories, without flowrun's
+/// own files, and the same for each for_each item that passed.
+fn step_files(st: &state::State, rid: &str) -> Result<Vec<String>, Error> {
+    let Some(r) = st.run(rid)? else { return Ok(vec![]) };
+    let run_dir = Path::new(&r.run_dir);
+    let own = ["flow.toml", "vars.json", "prompts.json", "flow_status.json", "logs", "outcomes", "outputs", "work"].map(String::from);
+    let reported: Vec<String> = st.steps(rid)?.iter().map(|s| format!("{}.json", pyfmt::safe_name(&s.path))).collect();
+    let mut found: Vec<String> = vec![];
+    for (dir, own) in [(run_dir.to_path_buf(), &own[..]), (run_dir.join("work"), &[]), (run_dir.join("outputs"), &reported[..])] {
+        let mut names: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+            .map(|x| (x.file_name().to_string_lossy().into_owned(), x.path().is_dir()))
+            .filter(|(n, _)| !n.starts_with('.') && !own.contains(n))
+            .map(|(n, is_dir)| format!("{n}{}", if is_dir { std::path::MAIN_SEPARATOR_STR } else { "" }))
+            .collect();
+        names.sort();
+        found.extend(names.iter().map(|n| pstr(&dir.join(n))));
+    }
+    for c in st.children_of(rid)?.iter().filter(|c| c.status == "passed") {
+        found.extend(step_files(st, &c.id)?);
+    }
+    Ok(found)
 }
 
 fn cmd_logs(st: &state::State, rid: &str, step_filter: Option<&str>, follow: bool) -> Result<i32, Error> {

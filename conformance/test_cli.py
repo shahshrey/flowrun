@@ -990,9 +990,11 @@ class FreshProject(Base):
         first, review, second, _, after = calls
         self.assertIn("explainer on tides to $RUN_DIR/explainer.md", first["prompt"])
         self.assertIn("# Reviewer", review["prompt"])
+        self.assertIn("Is $RUN_DIR/explainer.md accurate", review["prompt"])
         self.assertNotEqual(review["session"], first["session"])
         self.assertIn("NAME-THE-MOON", second["prompt"])
         self.assertEqual((second["session"], second["resume"]), (first["session"], True))
+        self.assertIn("Sum up $RUN_DIR/explainer.md", after["prompt"])
         self.assertIn("$RUN_DIR/summary.md", after["prompt"])
         self.assertEqual(self.files(p), [str(self.runs / "r" / f) for f in ("explainer.md", "summary.md")])
 
@@ -1028,9 +1030,31 @@ class FreshProject(Base):
             self.assertEqual(self.files(p), [str(self.runs / "a" / "notes") + os.sep, str(self.runs / "a" / "run.json")])
         self.plan({"*": {"write": {f"{i:02}.md": "x" for i in range(12)}}})
         files = self.files(self.start("hello", "b"))
-        self.assertEqual((len(files), files[9:]), (11, [str(self.runs / "b" / "09.md"), f"and 2 more in {self.runs / 'b'}"]))
+        self.assertEqual((len(files), files[9:]), (11, [str(self.runs / "b" / "09.md"), "and 2 more: flowrun status b shows the directory and the items"]))
         self.plan({})
         self.assertNotIn("Files from this run", self.start("hello", "c").stdout)
+        # $RUN_DIR/outputs also holds what flowrun stores for [steps.outputs]
+        self.add("flows/hello.toml", '[steps.outputs]\nn = "number"\n')
+        self.plan({"*": {"write": {"outputs/write-greeting.json": '{"n": 1}', "outputs/report.md": "x"}}})
+        self.assertEqual(self.files(self.start("hello", "d")), [str(self.runs / "d" / "outputs" / "report.md")])
+
+    def test_the_files_of_a_batch(self):
+        """The results are in the runs of the items; an item that failed has none."""
+        (self.home / "flows" / "each.toml").write_text(textwrap.dedent("""
+            flow = "each"
+            [[steps]]
+            id = "all"
+            [steps.for_each]
+            flow = "review-loop"
+            items = "{{home}}/topics.json"
+            item_vars = { topic = "{item}" }
+            parallel = 1
+        """), encoding="utf-8")
+        (self.home / "topics.json").write_text('["tides", "rain"]', encoding="utf-8")
+        self.assertEqual(self.files(self.start("each", "e")),
+                         [str(self.runs / f"e.{i}" / f) for i in (1, 2) for f in ("explainer.md", "summary.md")])
+        self.plan({**self.WROTE, "summarize": [{"barrier": "both", "parties": 2, "barrier_timeout": 0, "write": {"summary.md": "S"}}]})
+        self.assertEqual(self.files(self.start("each", "f")), [str(self.runs / "f.2" / f) for f in ("explainer.md", "summary.md")])
 
     # ---------------------------------------------------------------- the README
     def test_every_readme_block_is_tested(self):
@@ -1078,7 +1102,9 @@ class FreshProject(Base):
         f = self.home / "flows" / "review-loop.toml"
         created = f.read_text(encoding="utf-8") if f.exists() else None
         f.write_text(README[REVIEW_LOOP][0], encoding="utf-8")
-        self.start("review-loop", "r", "--var", "topic=tides")
+        command = re.search(r"Run it with `flowrun (start [^`]*)`", (ROOT / "README.md").read_text(encoding="utf-8")).group(1)
+        p = self.cli(*command.split())
+        self.assertEqual(p.returncode, 0, p.out)
         self.assertEqual(len(self.calls("write.check")), 1)
         self.assertEqual(created, README[REVIEW_LOOP][0])
 
