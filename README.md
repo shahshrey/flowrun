@@ -1,7 +1,7 @@
 # flowrun
 
 flowrun runs a multi-step job through the Claude Code, Codex or Copilot command line you already use.
-It can check each step before moving on, and it continues where it stopped after a crash.
+It can check a step's work before moving on, and it continues where it stopped after a crash.
 
 Try it if you already script those tools and want the steps in one file.
 
@@ -85,7 +85,8 @@ flowrun start hello --var name=Ada     # needs the claude CLI, or pass --provide
 flowrun status
 ```
 
-`start` makes one short agent call. When it passes, the greeting is in `flow-runs/<run id>/work/hello.md`.
+`start` makes one short agent call. The agent is told to write the greeting to
+`flow-runs/<run id>/work/hello.md`.
 
 Next, try the example with the reviewer: `flowrun start review-loop --var topic=tides`. It makes three agent
 calls if the first draft is approved. The 0.2.0 download does not create this example; a later release or a
@@ -110,7 +111,7 @@ documentation, read on January 2, 2027, not from trying them.
   script for you and can run many agents at once. Claude Code only.
 
 flowrun is smaller. It has no git worktrees, no pause for a person's approval and no web page. Choose it if
-one binary, a TOML file and a check on each step are enough.
+one binary, TOML files and checked steps are enough.
 
 ## What a flow can do
 
