@@ -4,7 +4,7 @@ Found a bug? Open a [bug report](https://github.com/shahshrey/flowrun/issues/new
 
 ## Build
 
-You need [Rust](https://rustup.rs) 1.85 or newer.
+You need [Rust](https://rustup.rs) 1.85 or newer and the linker it uses: `build-essential` on Debian and Ubuntu, the Xcode command line tools on macOS, or the Visual Studio C++ build tools on Windows.
 
 ```bash
 git clone https://github.com/shahshrey/flowrun
@@ -40,7 +40,7 @@ The tests use a fake agent, a small Python script. They never start a real agent
 - It does one thing, and the pull request says what was wrong or missing.
 - It comes with a test that fails without the change. If users can see the change, put the test in `conformance/test_cli.py`.
 - It works on Linux, macOS and Windows. CI runs the tests on all three.
-- If users will notice it, it adds a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
+- If users will notice it, it adds a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md). A new or changed flow key, setting or command also goes into the README.
 
 [AGENTS.md](AGENTS.md) has the code layout and the rules for every change, for people as well as for agents. Two that are easy to miss: do not run `cargo fmt`, and do not add dependencies.
 

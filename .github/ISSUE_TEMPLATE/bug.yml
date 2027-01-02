@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: flowrun version
-      description: The output of `flowrun --version`
+      description: The output of `flowrun --version`. If you built it yourself, add the commit.
       placeholder: flowrun 0.2.0
     validations:
       required: true
@@ -42,7 +42,7 @@ body:
     id: flow
     attributes:
       label: Flow file
-      description: The smallest flow that shows the problem. Leave this empty if the problem has nothing to do with a flow.
+      description: The smallest flow that shows the problem, and the parts of `agents/agents.toml` and `flowrun.toml` that it needs. Leave this empty if the problem has nothing to do with a flow.
       render: toml
   - type: textarea
     id: output
