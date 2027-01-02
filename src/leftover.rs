@@ -98,6 +98,15 @@ fn parse(text: &str) -> Option<Saved> {
 /// child shares that lock until it becomes the command, so no record can still be waiting for its
 /// process id. Returns (step, process id) of what was alive; Error::LockHeld when something stays alive.
 pub fn end_interrupted(logs: &Path) -> R<Vec<(String, u32)>> {
+    #[cfg(unix)]
+    if let Ok(mine) = std::env::var(TOKEN) {
+        let mine = format!("{TOKEN}={mine}");
+        for path in [records(logs, "proc")?, records(logs, "left")?, records(logs, "old")?].concat() {
+            if let Some(s) = parse(&String::from_utf8_lossy(&std::fs::read(&path)?)).filter(|s| carries(mine.as_bytes(), &s.token)) {
+                return Err(Error::LockHeld(format!("this terminal or program was started by step {} of the run and may have to end first. Resume from another terminal, or with --detach", s.step)));
+            }
+        }
+    }
     let ended = end_records(logs, "proc", None)?;
     for path in records(logs, "left")? {
         std::fs::rename(&path, path.with_extension("old"))?;
@@ -136,17 +145,14 @@ fn end_records(logs: &Path, ext: &str, work: Option<&str>) -> R<Vec<(String, u32
             if work.is_some_and(|w| w != s.step) {
                 continue;
             }
-            #[cfg(unix)]
-            if std::env::var(TOKEN).is_ok_and(|v| carries(format!("{TOKEN}={v}").as_bytes(), &s.token)) {
-                return Err(Error::LockHeld(format!("this command was started by step {} of the run, which has to end first. Resume from another terminal", s.step)));
-            }
             match end(&s, ext == "proc") {
                 Ok(true) => ended.push((s.step, s.pid)),
                 Ok(false) => {}
                 Err(pids) => {
                     let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+                    let force = if work.is_some() { " with --force" } else { "" }; // see run_step_safe
                     return Err(Error::LockHeld(format!(
-                        "step {} still has running processes from before flowrun stopped (pid {}), and flowrun could not end them or make sure that they are its own. End them and resume again. If they have nothing to do with this run, delete {}",
+                        "step {} still has running processes from before flowrun stopped (pid {}), and flowrun could not end them or make sure that they are its own. End them and resume again{force}. If they have nothing to do with this run, delete {}",
                         s.step, pids.join(", "), path.display())));
                 }
             }

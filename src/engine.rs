@@ -1088,6 +1088,13 @@ impl Engine {
     fn run_step_safe(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, feedback: &str) -> R<()> {
         let path = format!("{prefix}{}", s.id);
         let r = self.render_step(rid, s, prefix).and_then(|s| self.run_step(rid, run_dir, &s, prefix, feedback));
+        if let Err(Error::LockHeld(m)) = &r {
+            // end_old could not clear the way: stop the run, so that a forced resume can still do this step
+            self.st().event(rid, Some(&path), "still_running", m)?;
+            self.say(&format!("{rid} {path}: {m}"));
+            self.st().abort_top(rid)?;
+            return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
+        }
         if let Err(e) = r {
             let reason = if let Error::Missing(m) = e {
                 m
@@ -1510,6 +1517,8 @@ impl Engine {
         if pystrip(&input).is_empty() {
             return Ok(Reply::BadInput(format!("{} is empty, so the question about it was not asked", q.input.as_deref().unwrap_or("the text"))));
         }
+        // in a check, it is recorded as the check's work: see leftover.rs
+        let n = tag.strip_prefix("check.").map(|n| ("FLOW_ITERATION", n.to_string()));
         let (mut cmd, stdin) = ag::decision_command(&self.decider, &q.question, &q.choices, &input);
         if self.decider.provider == "command" {
             cmd = self.resolve_cmd(&cmd);
@@ -1518,7 +1527,7 @@ impl Engine {
         let log = unique(&run_dir.join("logs").join(format!("{}.{tag}.decision.log", pyfmt::safe_name(path))));
         let r = {
             let _slot = self.global_sem.as_ref().map(|g| g.acquire(&|| abort.is_some_and(|f| f())));
-            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, &[]), run_dir, timeout, &log, abort).map_err(|e| match e {
+            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, n.as_slice()), run_dir, timeout, &log, abort).map_err(|e| match e {
                 Error::Missing(_) => Error::Missing(ag::decider_missing(&self.decider, &cmd[0])),
                 e => e,
             })?

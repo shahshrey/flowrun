@@ -1939,6 +1939,82 @@ class AbortResume(Base):
             self.assertEqual((run / "first.txt").read_text(), "alive", "the check still needs the server")
         self.assertEqual((run / "second.txt").read_text(), "ended", "the command ran beside what its first try left")
 
+    @unittest.skipIf(os.name == "nt", "the step's Job Object ends everything it started")
+    def test_resume_from_a_shell_of_the_step_is_refused_and_loses_nothing(self):
+        cmd = self.pyscript("cmd", """
+            import os, subprocess, sys, time
+            d = os.environ["RUN_DIR"]
+            if os.path.exists(d + "/started"):
+                sys.exit(0)
+            code = '''
+            import os, subprocess, sys, time
+            d = sys.argv[1]
+            while not os.path.exists(d + "/go"):
+                time.sleep(0.05)
+            p = subprocess.run([os.environ["FLOWRUN"], "resume", "r", "--force"], capture_output=True, text=True)
+            open(d + "/tmp", "w").write(f"{p.returncode} {p.stderr}")
+            os.rename(d + "/tmp", d + "/inside")
+            time.sleep(60)
+            '''
+            import textwrap
+            subprocess.Popen([sys.executable, "-c", textwrap.dedent(code), d], start_new_session=True)
+            open(d + "/started", "w").close()
+            time.sleep(60)
+        """)
+        self.flow("in", f"""
+            flow = "in"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{cmd}"]
+        """)
+        run = self.runs / "r"
+        self.detached_pid(self.start("in", "r", "--detach"))
+        self.wait_for(lambda: (run / "started").exists(), 30, "the step started")
+        self.cli("abort", "r")
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        (run / "go").touch()
+        self.wait_for(lambda: (run / "inside").exists(), 30, "the resume inside the step's shell")
+        self.assertRegex((run / "inside").read_text(encoding="utf-8"), "^4 run is busy: .* started by step a ")
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(self.final("r")["by"]["a"]["status"], "passed")
+
+    def test_a_question_is_not_asked_beside_its_earlier_try(self):
+        ask = self.pyscript("ask", """
+            import os, subprocess, sys
+            out = os.path.join(os.environ["RUN_DIR"], "q.txt")
+            if os.path.exists(out + ".started"):
+                import time
+                open(out, "a").write("second\\n")
+                time.sleep(12)
+                print('{"value": true, "probability": 1}')
+                sys.exit(0)
+            code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+            p = subprocess.Popen([sys.executable, "-c", code, out], start_new_session=True)
+            open(out + ".started", "w").close()
+            p.wait()
+        """)
+        (self.agents / "agents.toml").write_text(AGENTS_TOML + f'[decisions]\nprovider = "command"\ncommand = ["{ask}"]\n', encoding="utf-8")
+        self.flow("qu", f"""
+            flow = "qu"
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [steps.check]
+            question = "Is it good?"
+            text = "yes"
+        """)
+        run = self.runs / "r"
+        self.detached_pid(self.start("qu", "r", "--detach"))
+        self.wait_for(lambda: (run / "q.txt.started").exists(), 30, "the question was asked")
+        self.cli("abort", "r")
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(len(self.calls("a")), 1, "the finished work is not repeated")
+        self.assertEqual((run / "q.txt").read_text(encoding="utf-8").split(), ["second"])
+
     def test_resumed_loop_ends_old_work_before_the_next_pass(self):
         """Step a passed and left work in its own session. flowrun dies in step b, and after the resume
         the loop's check asks for another pass, which starts a again."""

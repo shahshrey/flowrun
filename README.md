@@ -240,10 +240,10 @@ If flowrun itself was killed (`kill -9`, out of memory), Windows ends its agents
 with `FLOW_ALLOW_UNCONTAINED=1`). On Linux and macOS they run on, so `resume` first ends them, and only then
 starts a step. It ends only processes that it can prove to be its own. If one stays alive or is in doubt,
 `resume` starts nothing, names it and exits with code 4 (with `--detach`, the runner log says so). What a
-command left in the background on purpose, such as a server, goes on until a resumed run repeats its step, and
-a run that a step started with `--detach` goes on in any case. A process is not found if it left its step's
-process group and its environment was cleared or cannot be read, as for programs that are part of macOS and
-programs that protect themselves from being read.
+command left in the background on purpose, such as a server, goes on until a resumed run repeats its step (if
+it then cannot be ended, the run is aborted), and a run that a step started with `--detach` goes on in any
+case. A process is not found if it left its step's process group and its environment was cleared or cannot be
+read, as for programs that are part of macOS and programs that protect themselves from being read.
 
 When a run passes, `start` and `resume` end with the files that its steps left in the run directory (for a batch, also those of its items).
 
@@ -260,8 +260,8 @@ Environment variables:
   `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).
 
 Every step receives `FLOW_HOME`, `RUN_DIR` (forward slashes), `FLOW_RUN_DIR` (native path),
-`RUN_JSON` (`$RUN_DIR/run.json`, a file for your own steps; flowrun does not create it), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, `FLOW_STEP`, and `FLOW_PROC_ID` (by which `resume` knows its own processes). Check scripts also
-receive `FLOW_ITERATION` (attempt number).
+`RUN_JSON` (`$RUN_DIR/run.json`, a file for your own steps; flowrun does not create it), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, `FLOW_STEP`, and `FLOW_PROC_ID` (by which `resume` knows its own processes). Check scripts, and
+a decision command in a check, also receive `FLOW_ITERATION` (attempt number).
 
 ### Per-home config: `flowrun.toml`
 
