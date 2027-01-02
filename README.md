@@ -1,28 +1,30 @@
 # flowrun
 
-A fast, single-binary runner for multi-step AI-agent flows, written in Rust. You describe a
-workflow as a TOML **flow** in `flows/<name>.toml`: a graph of steps where agent steps drive an
-agent CLI (`claude`, `codex`, `copilot`, or `command`), `run` steps execute commands, and **check** scripts
-decide whether a step really passed. Run state lives in SQLite, so a crashed or killed run resumes
-where it stopped.
+flowrun runs a multi-step job through the Claude Code, Codex or Copilot command line you already use.
+It can check a step's work before moving on, and it continues where it stopped after a crash.
 
-- One single binary (`flowrun` / `flowrun.exe`, 1.3 to 1.8 MB). Dependencies: `serde_json` and `toml` only.
-- **Platforms: Windows, Linux, and macOS.**
-  - SQLite loads dynamically at runtime (`winsqlite3.dll` on Windows, `libsqlite3` on Linux/macOS) — no C compiler needed.
-  - Process trees are contained with Job Objects on Windows and process groups (`SIGTERM` → `SIGKILL`) + `SIGINT`/`SIGTERM` handlers on Linux/macOS.
+Try it if you already script those tools and want the steps in one file.
 
-Features: `after` dependencies (parallel where the graph allows), agent steps with shared `thread`
-context, `run` command steps, flat `check` scripts with retries and feedback, check loops with
-`loop` steps, `group` + `finally` steps, `for_each` batches (one child run per item), `prompt_file`
-support, strict flow loading, resume after a crash, abort, Windows Job Object process containment
-(fail closed), detached runs.
+You write the steps in a TOML file. In [this example](#flow-format-flowsnametoml), one agent writes a
+draft and a second agent reviews it. A rejected draft goes back to the writer with the reason, and the next
+step starts only after the draft is approved. A check can also be a script of your own, such as your tests.
+If a run is cut off, `flowrun resume <run id>` continues it without repeating finished steps.
+
+<!-- DEMO: the recording goes here, under the description and above "What you need". -->
+
+## What you need
+
+- **One agent tool, installed and logged in:** [Claude Code](https://code.claude.com/docs/en/setup),
+  [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) or
+  [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli).
+  flowrun starts that tool for you and has no login of its own.
+- **Linux (glibc 2.34 or newer), macOS or Windows (x86_64).**
+- **On Linux, the SQLite library.** Windows and macOS include it. On Debian and Ubuntu, this installs it
+  and `curl`, which the next step uses: `sudo apt-get update && sudo apt-get install curl libsqlite3-0`
 
 ## Install
 
-Download a binary from the [latest release](https://github.com/shahshrey/flowrun/releases/latest),
-or use the commands below. `SHA256SUMS.txt` in each release has the checksums.
-
-**Linux and macOS** (installs to `~/.local/bin`, which must be on your `PATH`):
+**Linux and macOS** (installs to `~/.local/bin`):
 
 ```bash
 os=$(uname -s | sed 's/Darwin/macos/; s/Linux/linux/')
@@ -30,10 +32,12 @@ arch=$(uname -m | sed 's/arm64/aarch64/')
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/shahshrey/flowrun/releases/latest/download/flowrun-$os-$arch.tar.gz" |
   tar -xz -C ~/.local/bin --strip-components=1 "flowrun-$os-$arch/flowrun"
+export PATH="$HOME/.local/bin:$PATH"
 flowrun --version
 ```
 
-On Linux, the binaries need glibc 2.34 or newer. Install the SQLite runtime library if it is missing (`libsqlite3-0` on Debian/Ubuntu).
+The `export` line lets this terminal find `flowrun`. To keep it for new terminals, add the same line to
+`~/.bashrc`, or to `~/.zshrc` if you use zsh (the default on macOS).
 
 **Windows** (PowerShell; installs to `%LOCALAPPDATA%\Programs\flowrun`):
 
@@ -43,21 +47,35 @@ $zip = "$env:TEMP\flowrun.zip"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest -UseBasicParsing https://github.com/shahshrey/flowrun/releases/latest/download/flowrun-windows-x86_64.zip -OutFile $zip
 & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $dir --strip-components=1
-& "$dir\flowrun.exe" --version
+$env:Path = "$dir;$env:Path"
+flowrun --version
 ```
 
-Add that folder to your `PATH` to run `flowrun` from anywhere.
+The `$env:Path` line lets this window find `flowrun`. To keep it for new windows, add the folder to your
+user `Path` in the Windows settings for environment variables.
 
-The binaries are not code-signed. If you download with a browser, Windows SmartScreen or macOS
-Gatekeeper can show a warning.
-
-**From source** (needs [Rust](https://rustup.rs) 1.85 or newer):
+**From source** (needs [Rust](https://rustup.rs) 1.85 or newer and the linker it uses: `build-essential` on
+Debian and Ubuntu, the Xcode command line tools on macOS, or the Visual Studio C++ build tools on Windows):
 
 ```bash
 cargo install --locked --git https://github.com/shahshrey/flowrun
 ```
 
+You can also download a file from the [latest release](https://github.com/shahshrey/flowrun/releases/latest),
+which has the checksums in `SHA256SUMS.txt`. The binaries are not code-signed: if you download with a
+browser, Windows SmartScreen or macOS Gatekeeper can show a warning.
+
+This page describes the `main` branch. What the latest release does not have yet is under "Unreleased" in
+the [changelog](CHANGELOG.md), if anything is; a build from source has it.
+
 ## Quick start
+
+> [!WARNING]
+> Agents run with their permission prompts turned off. They can change files and run commands without asking
+> you, and flowrun is not a sandbox. Read a flow before you run it, and read [SECURITY.md](SECURITY.md) before
+> you run one that you did not write.
+
+Claude steps run without your MCP servers: flowrun starts Claude Code with an empty list of them.
 
 ```bash
 flowrun init my-project
@@ -67,21 +85,43 @@ flowrun start hello --var name=Ada     # needs the claude CLI, or pass --provide
 flowrun status
 ```
 
-Agents run with their permission prompts turned off. Read [SECURITY.md](SECURITY.md) before you
-run a flow that you did not write.
+`start` makes one short agent call. The agent is told to write the greeting to
+`flow-runs/<run id>/work/hello.md`.
 
-## Tests
+Next, try the example with the reviewer: `flowrun start review-loop --var topic=tides`. It makes three agent
+calls if the first draft is approved. The 0.2.0 download does not create this example; a later release or a
+build from source does.
 
-- `cargo test --release`: unit tests, including engine tests that run `tests/fake_agent.py`.
-- `cargo build --release`: needed before the next three commands.
-- `python -X utf8 -I conformance/test_cli.py`: black-box tests that drive the release binary
-  through its CLI only (set `FLOWRUN_CMD` to a JSON argv list to test another build).
-- `sh conformance/first_run.sh ubuntu:24.04`: the first run in a clean container without SQLite and agent CLIs
-  (Linux with Docker).
-- `python -X utf8 -I conformance/bench.py --out bench.json`: CLI benchmark.
+## Other tools
 
-Python is only needed for the tests and for Python steps. Agents record their result with the
-binary itself, `"$FLOWRUN" done pass` (see below).
+These also run multi-step agent work from a file or a script. The notes come from each tool's own
+documentation, read on January 2, 2027, not from trying them.
+
+- [Archon](https://github.com/coleam00/Archon): YAML workflows for Claude Code, Codex and Pi. Has git
+  worktrees, pauses for your approval, a web console and workflow packs to install.
+- [TAKT](https://github.com/nrslib/takt): YAML workflows for Claude Code, Codex, Copilot CLI, Cursor and
+  more. Has worktrees, review loops and a web page. Needs Node.js.
+- [Conductor](https://github.com/microsoft/conductor) from Microsoft: YAML workflows for Copilot, Claude and
+  OpenAI models. Has a web dashboard, pauses for a person's decision and checkpoints. Needs Python 3.12 or newer.
+- [comanda](https://github.com/kris-hansen/comanda): writes the YAML from a description in English and runs
+  Claude Code, Codex, Gemini CLI and others. Has worktrees, quality gates and resume.
+- [Dagu](https://github.com/dagucloud/dagu): a general workflow engine, also a single binary, that can run
+  coding agents as steps. Has schedules, a web page and run history.
+- [Claude Code workflows](https://code.claude.com/docs/en/workflows): built into Claude Code, which writes the
+  script for you and can run many agents at once. Claude Code only.
+
+flowrun is smaller. It has no git worktrees, no pause for a person's approval and no web page. Choose it if
+one binary, TOML files and checked steps are enough.
+
+## What a flow can do
+
+- Run steps in order, or in parallel where nothing makes them wait (`after`).
+- Use an agent or a plain command for a step. Agent steps can share one conversation (`thread`).
+- Check a step with a script, a second agent or a question to a decision model, and try again with the reason.
+- Repeat a group of steps until a check passes (`loop`), or run a flow once for each item of a list (`for_each`).
+- Pass checked values between steps (`outputs`), skip steps (`when`), and always run a last step (`finally`).
+- Stop the whole run at a time or cost limit. Only Claude reports a cost.
+- Run in the background, stop (`abort`) and `resume`.
 
 ## Examples
 
@@ -301,7 +341,29 @@ Every agent, command, and check step gets `FLOWRUN`: the path of the running `fl
 
 It writes `{"outcome": ...}` JSON to `$FLOW_OUTCOME` and needs no Python.
 
+## Tests
+
+- `cargo test --release`: unit tests, including engine tests that run `tests/fake_agent.py`.
+- `cargo build --release`: needed before the next three commands.
+- `python -X utf8 -I conformance/test_cli.py`: black-box tests that drive the release binary
+  through its CLI only (set `FLOWRUN_CMD` to a JSON argv list to test another build).
+- `sh conformance/first_run.sh ubuntu:24.04`: the first run in a clean container without SQLite and agent CLIs
+  (Linux with Docker).
+- `python -X utf8 -I conformance/bench.py --out bench.json`: CLI benchmark.
+
+Python is only needed for the tests and for Python steps. Agents record their result with the
+binary itself, `"$FLOWRUN" done pass` (see above).
+
 ## Design
+
+flowrun is one binary of about 2 MB, written in Rust. Its only direct dependencies are `serde_json` and `toml`.
+
+- SQLite holds the state of a run. It is loaded at runtime (`winsqlite3.dll` on Windows, `libsqlite3` on
+  Linux and macOS), so a build needs no C compiler.
+- Windows ends a step's whole process tree with a Job Object; if a process cannot be put in one, it does not
+  run (unless `FLOW_ALLOW_UNCONTAINED=1`). Linux and macOS use process groups (`SIGTERM`, then `SIGKILL`) and
+  handle `SIGINT` and `SIGTERM`.
+- Flow files are loaded strictly: an unknown key is an error.
 
 | Module | Notes |
 |---|---|
@@ -318,7 +380,6 @@ It writes `{"outcome": ...}` JSON to `$FLOW_OUTCOME` and needs no Python.
 | `pyfmt.rs` | Stable JSON formatting, repr, path helpers |
 | `regex.rs` | Built-in regex engine for var `pattern` validation |
 | `sha256.rs` | `for_each` manifests and verify stamps |
-
 
 ## License
 
