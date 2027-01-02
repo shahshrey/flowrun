@@ -955,6 +955,9 @@ class MissingPrograms(Base):
                 for other in install:
                     self.assertEqual(f"--provider {other}" in p.stderr, other != tool, p.stderr)
         self.no_run(self.start("s", "r", "--detach", "--provider", "claude", expect=None))
+        self.start("s", "used")
+        p = self.start("s", "used", "--provider", "claude", expect=2)
+        self.assertIn("run used already exists", p.stderr)
 
     def test_start_names_the_missing_command_of_an_agent(self):
         self.flow("s", f'flow = "s"\n[[steps]]\nid = "l"\n[[steps.loop]]\nid = "a"\n{AGENT}\n[steps.check]\ncommand = ["{self.ok}"]\n')
@@ -964,6 +967,14 @@ class MissingPrograms(Base):
                 self.no_run(p)
                 self.assertIn(f"error: {program} {problem}. Install it, or correct the command of agent worker.", p.stderr)
                 self.assertIn("--provider claude or --provider codex or --provider copilot", p.stderr)
+
+    def test_a_file_that_is_no_program_is_not_called_missing(self):
+        self.flow("s", f'flow = "s"\n[[steps]]\nid = "a"\n{AGENT}\n')
+        (self.home / "notes").write_text("no program", encoding="utf-8")
+        self.start("s", "r", expect=1, env={"FLOW_AGENT_COMMAND": json.dumps([(self.home / "notes").as_posix()])})
+        why = self.final("r")["by"]["a"]["reason"]
+        self.assertNotIn("does not exist", why)
+        self.assertNotIn("not installed", why)
 
     def test_a_later_agent_fails_with_the_same_message(self):
         """A step before it may install the program, so start does not refuse the run."""

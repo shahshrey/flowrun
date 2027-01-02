@@ -220,7 +220,7 @@ flowrun events <run id> [--n 50]
 flowrun done pass | retry <reason> | fail <reason>
 ```
 
-Exit codes: 0 passed, 1 failed or another error, 2 wrong usage, flow or config, or a missing agent CLI, 3 the run was aborted or
+Exit codes: 0 passed, 1 failed or another error, 2 wrong usage, flow or config, or `start` found no agent CLI, 3 the run was aborted or
 reached a limit and needs `resume --force`, 4 the run is busy.
 
 Run status: `creating`, `pending`, `running`, `passed`, `failed`, `aborted`, `skipped` (an item that was not started).

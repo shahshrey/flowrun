@@ -18,7 +18,7 @@ cd "$(mktemp -d)"
 want 'Initialized' 0 flowrun init .
 want 'write-greeting' 0 flowrun show hello
 want "error: cannot load the SQLite library libsqlite3.so.0. To install it: $install" 1 flowrun start hello
-sh -c "$install" </dev/null >/dev/null 2>&1
+sh -c "$install" </dev/null >/tmp/install.log 2>&1 || { cat /tmp/install.log; echo "FAILED: $install"; exit 1; }
 want 'error: claude is not installed or not on PATH. Have another tool? Add --provider codex or --provider copilot. To install claude: ' 2 flowrun start hello
 runs=$(flowrun status)
 [ -z "$runs" ] || { echo "FAILED: a refused start left a run: $runs"; exit 1; }

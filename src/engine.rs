@@ -533,7 +533,7 @@ impl Engine {
         let vars_j = J::Object(vars.iter().map(|(k, v)| (k.clone(), J::String(v.clone()))).collect::<Map<_, _>>());
         let _lock = FileLock::acquire(&self.cfg.runs_root.join(".locks").join(format!("{rid}.create.lock")))?;
         let st = self.state()?;
-        if parent.is_none() {
+        if parent.is_none() && st.run(&rid)?.is_none() {
             self.check_first_agents(&f.steps, &self.env(&run_dir, &rid, "", &[]))?;
         }
         st.reserve_run(&rid, &f.name, &vars_j, &run_dir_s, parent, parent_step, item_index)?;

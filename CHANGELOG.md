@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fixed: when `claude`, `codex` or `copilot` was not installed, the first run ended with `engine error: [Errno 2] No such file or directory`. The error now names the missing tool, how to install it and `--provider` for another one. `start` finds this out before it creates a run if a step that starts first needs the tool. A missing program of a command step, a check or your own agent command is named too.
+- Fixed: when `claude`, `codex` or `copilot` was not installed, the first run ended with `engine error: [Errno 2] No such file or directory`. The error now names the missing tool, how to install it and `--provider` for another one. `start` finds this out before it creates a run if an agent step that starts first needs the tool. A missing program of a command step, a check or your own agent command is named too.
 - Fixed: without the SQLite library, `start` named the files of every system. It now names only the one for your system and, on Debian, Ubuntu and systems based on them, the command that installs it.
 
 ## 0.2.0
