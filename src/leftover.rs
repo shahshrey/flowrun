@@ -10,9 +10,9 @@
 //! everything it starts inherits. One such process in the recorded group proves the whole group, since
 //! a group's id is not used again while the group has a member.
 //!
-//! When a step ends or is stopped, its group is killed, but what moved to another group or session may
-//! live on. The record then stays: if the step is repeated after a resume, they end first. What a
-//! finished step left behind, such as a server, is left alone.
+//! When a command ends or is stopped, its group is killed, but what moved to another group or session
+//! may live on, for example a server for the step's check. The record then becomes `<token>.left`, and
+//! with the next runner `<token>.old`: that runner ends it only if it starts the same work again.
 use crate::err::{Error, R};
 use crate::pyfmt::uuid4;
 use crate::sys;
@@ -61,6 +61,7 @@ impl Record {
         {
             let group = sys::group_members(pid); // first: they are dying, and must not look like strays
             if sys::find_by_env(&|e| carries(e, &self.token)).iter().any(|p| !group.iter().any(|m| m.0 == *p)) {
+                let _ = std::fs::rename(&self.path, self.path.with_extension("left"));
                 return;
             }
         }
@@ -93,28 +94,53 @@ fn parse(text: &str) -> Option<Saved> {
     Some(Saved { token, boot, step, pid, start: next().unwrap_or_default() })
 }
 
-/// End everything that the records in `logs` still name. The caller holds the run's lock. A child
-/// shares that lock until it becomes the command, so no record can still be waiting for its process id.
-/// `finished`: the step is not going to be repeated.
-/// Returns (step, process id) of what was alive; Error::LockHeld when something stays alive.
-pub fn end_all(logs: &Path, finished: &dyn Fn(&str) -> bool) -> R<Vec<(String, u32)>> {
+/// For a new runner: end what was running when the last one died. The caller holds the run's lock. A
+/// child shares that lock until it becomes the command, so no record can still be waiting for its
+/// process id. Returns (step, process id) of what was alive; Error::LockHeld when something stays alive.
+pub fn end_interrupted(logs: &Path) -> R<Vec<(String, u32)>> {
+    let ended = end_records(logs, "proc", None)?;
+    for path in records(logs, "left")? {
+        std::fs::rename(&path, path.with_extension("old"))?;
+    }
+    Ok(ended)
+}
+
+/// Before work starts again: end what it left behind under an earlier runner.
+pub fn end_old(logs: &Path, work: &str) -> R<Vec<(String, u32)>> {
+    end_records(logs, "old", Some(work))
+}
+
+fn records(logs: &Path, ext: &str) -> R<Vec<PathBuf>> {
     let dir = match std::fs::read_dir(logs) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.into()),
     };
-    let mut ended = vec![];
+    let mut out = vec![];
     for entry in dir {
-        let path = entry?.path();
-        if path.extension().is_none_or(|x| x != "proc") {
-            continue;
-        }
-        if let Some(s) = parse(&String::from_utf8_lossy(&std::fs::read(&path)?)).filter(|s| !finished(&s.step)) {
+        out.push(entry?.path());
+    }
+    out.retain(|p| p.extension().is_some_and(|x| x == ext));
+    Ok(out)
+}
+
+fn end_records(logs: &Path, ext: &str, work: Option<&str>) -> R<Vec<(String, u32)>> {
+    let mut ended = vec![];
+    for path in records(logs, ext)? {
+        let text = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // a step beside this one removed its own
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(s) = parse(&String::from_utf8_lossy(&text)) {
+            if work.is_some_and(|w| w != s.step) {
+                continue;
+            }
             #[cfg(unix)]
             if std::env::var(TOKEN).is_ok_and(|v| carries(format!("{TOKEN}={v}").as_bytes(), &s.token)) {
                 return Err(Error::LockHeld(format!("this command was started by step {} of the run, which has to end first. Resume from another terminal", s.step)));
             }
-            match end(&s) {
+            match end(&s, ext == "proc") {
                 Ok(true) => ended.push((s.step, s.pid)),
                 Ok(false) => {}
                 Err(pids) => {
@@ -132,7 +158,7 @@ pub fn end_all(logs: &Path, finished: &dyn Fn(&str) -> bool) -> R<Vec<(String, u
 
 /// Ok(true): it was alive and has ended. Err: these processes are still alive.
 #[cfg(windows)]
-fn end(s: &Saved) -> Result<bool, Vec<u32>> {
+fn end(s: &Saved, _group: bool) -> Result<bool, Vec<u32>> {
     match sys::end_process(s.pid, &s.start, (crate::agents::KILL_WAIT * 1000.0) as u32) {
         Some(false) => Err(vec![s.pid]),
         x => Ok(x.is_some()),
@@ -146,9 +172,10 @@ fn carries(entry: &[u8], token: &str) -> bool {
     entry.strip_prefix(TOKEN.as_bytes()).and_then(|v| v.strip_prefix(b"=")).is_some_and(|v| v.split(|c| *c == b'/').any(|t| t == token.as_bytes()))
 }
 
-/// Ok(true): it was alive and has ended. Err: these processes are still alive.
+/// Ok(true): it was alive and has ended. Err: these processes are still alive. Without `group`, the
+/// recorded group has ended before, and its id may belong to others now.
 #[cfg(unix)]
-fn end(s: &Saved) -> Result<bool, Vec<u32>> {
+fn end(s: &Saved, group: bool) -> Result<bool, Vec<u32>> {
     use std::time::{Duration, Instant};
     if s.boot != sys::boot_id() {
         return Ok(false); // the computer was restarted
@@ -158,7 +185,7 @@ fn end(s: &Saved) -> Result<bool, Vec<u32>> {
     let mut asked: Option<Instant> = None;
     let mut quiet = 0;
     loop {
-        let mut group = sys::group_members(s.pid);
+        let mut group = if group { sys::group_members(s.pid) } else { vec![] };
         if !s.start.is_empty() && group.iter().any(|(pid, start)| *pid == s.pid && !start.is_empty() && *start != s.start) {
             group.clear(); // another process has the id of our first one: our group had ended before that
         }
@@ -245,7 +272,7 @@ mod tests {
         let mut other = python(SLEEP);
         for (boot, start) in [(sys::boot_id(), "1".to_string()), ("an earlier boot".into(), if cfg!(windows) { "1".into() } else { start_time(&other) })] {
             let p = record(&logs, &boot, other.id(), &start);
-            assert_eq!(end_all(&logs, &|_| false).unwrap(), []);
+            assert_eq!(end_interrupted(&logs).unwrap(), []);
             assert!(!p.exists(), "nothing of ours is left, so the record goes away");
             assert!(other.try_wait().unwrap().is_none(), "a process that flowrun did not start was ended");
         }
@@ -263,7 +290,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let p = record(&logs, &sys::boot_id(), ours.id(), &start_time(&ours));
-        assert_eq!(end_all(&logs, &|_| false).unwrap(), [("a".to_string(), ours.id())]);
+        assert_eq!(end_interrupted(&logs).unwrap(), [("a".to_string(), ours.id())]);
         assert!(!p.exists());
         assert!(ours.try_wait().unwrap().is_some());
         let _ = std::fs::remove_dir_all(logs.parent().unwrap());
@@ -281,14 +308,14 @@ mod tests {
         first.wait().unwrap();
         let member: u32 = std::fs::read_to_string(&pidfile).unwrap().parse().unwrap();
         let p = record(&logs, &sys::boot_id(), first.id(), &start);
-        let Err(Error::LockHeld(why)) = end_all(&logs, &|_| false) else { panic!("the run must not go on") };
+        let Err(Error::LockHeld(why)) = end_interrupted(&logs) else { panic!("the run must not go on") };
         assert!(why.contains(&format!("(pid {member})")) && why.contains(&pstr(&p)), "{why}");
         assert_eq!(sys::group_members(first.id()).iter().map(|m| m.0).collect::<Vec<_>>(), [member], "it still runs");
         sys::killpg(first.id(), 9);
         while !sys::group_members(first.id()).is_empty() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(end_all(&logs, &|_| false).unwrap(), []);
+        assert_eq!(end_interrupted(&logs).unwrap(), []);
         assert!(!p.exists());
         let _ = std::fs::remove_dir_all(logs.parent().unwrap());
     }

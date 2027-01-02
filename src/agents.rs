@@ -833,8 +833,9 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
     let result = (|| -> R<ProcResult> {
         let out = File::create(&out_path)?;
         let err = File::create(&err_path)?;
-        let step = env.iter().find(|(k, _)| k == "FLOW_STEP").map_or("?", |(_, v)| v.as_str());
-        let rec = Record::create(log_path, step)?;
+        let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let check = if var("FLOW_ITERATION").is_some() { ".check" } else { "" }; // as the reviewer's own path
+        let rec = Record::create(log_path, &format!("{}{check}", var("FLOW_STEP").unwrap_or("?")))?;
         let mut c = Command::new(&exe);
         c.args(&cmd[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).env(TOKEN, rec.env()).current_dir(cwd)
             .stdin(match stdin {

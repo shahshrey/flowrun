@@ -1633,6 +1633,56 @@ class AbortResume(Base):
         if os.name != "nt":  # there, everything ends with the step's Job Object
             self.assertEqual((run / "serve").read_text(encoding="utf-8").split(), ["first"])
 
+    def test_resume_keeps_a_server_for_the_check_and_ends_it_before_the_step_repeats(self):
+        """The command leaves a server in its own session, and flowrun dies during the check. The
+        resumed check still needs that server; the second try of the command must not run beside it."""
+        serve = self.pyscript("serve", """
+            import os, subprocess, sys
+            d = os.environ["RUN_DIR"]
+            n = len([x for x in os.listdir(d) if x.startswith("beat")]) + 1
+            if n == 2:
+                size = os.path.getsize(d + "/beat1")
+                import time; time.sleep(1)
+                open(d + "/second.txt", "w").write("alive" if os.path.getsize(d + "/beat1") > size else "ended")
+            code = "import sys, time\\nend = time.time() + 40\\nwhile time.time() < end:\\n  open(sys.argv[1], 'a').write('x'); time.sleep(0.1)"
+            subprocess.Popen([sys.executable, "-c", code, d + f"/beat{n}"], start_new_session=True)
+            while not os.path.exists(d + f"/beat{n}"):
+                pass
+        """)
+        check = self.pyscript("check", """
+            import os, sys, time
+            d = os.environ["RUN_DIR"]
+            tries = open(d + "/checks.txt", "a+")
+            tries.write("x"); tries.flush(); tries.seek(0)
+            n = len(tries.read())
+            if n == 1:
+                time.sleep(60)
+            if n == 2:
+                size = os.path.getsize(d + "/beat1")
+                time.sleep(1)
+                open(d + "/first.txt", "w").write("alive" if os.path.getsize(d + "/beat1") > size else "ended")
+                sys.exit(1)
+        """)
+        self.flow("sv", f"""
+            flow = "sv"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{serve}"]
+            [steps.check]
+            command = ["{check}"]
+            max_attempts = 2
+        """)
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("sv", "r", "--detach"))
+        self.wait_for(lambda: (run / "checks.txt").exists() and (run / "checks.txt").stat().st_size, 30, "the check started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        if os.name != "nt":  # there, the server ends with the command's Job Object
+            self.assertEqual((run / "first.txt").read_text(), "alive", "the check still needs the server")
+        self.assertEqual((run / "second.txt").read_text(), "ended", "the command ran beside what its first try left")
+
     def test_resume_of_finished_run_reruns_nothing(self):
         self.flow("s", f"""
             flow = "s"

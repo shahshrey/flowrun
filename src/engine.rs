@@ -811,18 +811,25 @@ impl Engine {
         Ok(status)
     }
 
-    /// A runner that was killed or stopped can leave work of unfinished steps running. End it, also in
-    /// the runs below this one, before anything starts.
+    /// A runner that was killed can leave agents and commands running. End them, also those of the
+    /// runs below this one, before anything starts.
     fn end_leftovers(&self, rid: &str, run_dir: &Path) -> R<()> {
-        let all = self.st().step_statuses(rid)?;
-        // a reviewer runs as `<step>.check`
-        let finished = |step: &str| all.get(step).or_else(|| all.get(step.strip_suffix(".check")?)).is_some_and(|x| is_done(x));
-        for (step, pid) in crate::leftover::end_all(&run_dir.join("logs"), &finished)? {
-            self.st().event_j(rid, Some(&step), "leftover_ended", &json!({"pid": pid}))?;
-            self.say(&format!("{rid} {step}: ended what was still running from before flowrun stopped (pid {pid})"));
-        }
+        self.tell_ended(rid, crate::leftover::end_interrupted(&run_dir.join("logs"))?)?;
         for c in self.st().children_of(rid)? {
             self.end_leftovers(&c.id, Path::new(&c.run_dir))?;
+        }
+        Ok(())
+    }
+
+    /// This work starts again: end what it left in the background before the run was resumed.
+    fn end_old(&self, rid: &str, run_dir: &Path, work: &str) -> R<()> {
+        self.tell_ended(rid, crate::leftover::end_old(&run_dir.join("logs"), work)?)
+    }
+
+    fn tell_ended(&self, rid: &str, ended: Vec<(String, u32)>) -> R<()> {
+        for (step, pid) in ended {
+            self.st().event_j(rid, Some(&step), "leftover_ended", &json!({"pid": pid}))?;
+            self.say(&format!("{rid} {step}: ended what was still running from before flowrun stopped (pid {pid})"));
         }
         Ok(())
     }
@@ -1176,6 +1183,10 @@ impl Engine {
             }
             let n = attempts_done + 1;
             let work_done = std::mem::take(&mut resume_check);
+            if !work_done {
+                self.end_old(rid, run_dir, &path)?;
+                self.end_old(rid, run_dir, &format!("{path}.check"))?;
+            }
             st.event_j(rid, Some(&path), if work_done { "check_resumed" } else { "attempt" }, &json!({"n": n}))?;
             let outcome = match s.kind() {
                 _ if work_done => Ok(pass()),
@@ -1446,6 +1457,7 @@ impl Engine {
     /// no verdict is tried again, without using up one of the step's attempts.
     fn check(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<Verdict> {
         let c = s.check.as_ref().unwrap();
+        self.end_old(rid, run_dir, &format!("{path}.check"))?; // a reviewer and a check script both run as this
         let aborted = || abort.is_some_and(|f| f());
         let retried = |part: &dyn Fn() -> R<Verdict>| -> R<Verdict> {
             let mut v = part()?;
