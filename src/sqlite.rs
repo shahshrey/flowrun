@@ -39,11 +39,28 @@ struct Api {
     last_insert_rowid: unsafe extern "C" fn(Db) -> i64,
 }
 
+/// The library was not found: name it, with the command that installs it where we know the system.
+fn missing() -> String {
+    let lib = if cfg!(windows) { "winsqlite3.dll" } else if cfg!(target_os = "macos") { "libsqlite3.dylib" } else { "libsqlite3.so.0" };
+    let os = if cfg!(target_os = "linux") { std::fs::read_to_string("/etc/os-release").unwrap_or_default() } else { String::new() };
+    let how = install_command(&os, crate::sys::is_root()).map(|c| format!(". To install it: {c}")).unwrap_or_default();
+    format!("cannot load the SQLite library {lib}{how}")
+}
+
+/// `os_release`: the text of /etc/os-release. Only Debian and what is based on it comes without the
+/// library: the package managers of Fedora, RHEL, openSUSE and Arch need it themselves.
+fn install_command(os_release: &str, root: bool) -> Option<String> {
+    let of = |k: &str| os_release.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").replace(['"', '\''], "");
+    let sudo = if root { "" } else { "sudo " };
+    let debian = format!("{} {}", of("ID="), of("ID_LIKE=")).split_whitespace().any(|id| matches!(id, "debian" | "ubuntu"));
+    debian.then(|| format!("{sudo}apt-get update && {sudo}apt-get install libsqlite3-0"))
+}
+
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 fn api() -> Result<&'static Api, String> {
     API.get_or_init(|| unsafe {
-        let lib = crate::sys::Lib::open_sqlite().ok_or_else(|| "cannot load winsqlite3.dll / libsqlite3".to_string())?;
+        let lib = crate::sys::Lib::open_sqlite().ok_or_else(missing)?;
         macro_rules! f {
             ($n:literal) => {{
                 let p = lib.sym($n);
@@ -361,5 +378,35 @@ impl Drop for Conn {
             }
             (self.a.close_v2)(self.db);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_library_is_named_for_this_system_only() {
+        let m = missing();
+        for (lib, here) in [("winsqlite3.dll", cfg!(windows)), ("libsqlite3.dylib", cfg!(target_os = "macos")), ("libsqlite3.so.0", cfg!(target_os = "linux"))] {
+            assert_eq!(m.contains(lib), here, "{m}");
+        }
+        assert!(cfg!(target_os = "linux") || !m.contains("install"), "{m}");
+    }
+
+    #[test]
+    fn the_install_command_fits_the_distribution() {
+        let apt = "sudo apt-get update && sudo apt-get install libsqlite3-0";
+        for (os, want) in [
+            ("PRETTY_NAME=\"Debian GNU/Linux 12\"\nVERSION_ID=\"12\"\nID=debian\n", Some(apt)),
+            ("ID=ubuntu\nID_LIKE=debian\n", Some(apt)),
+            ("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n", Some(apt)),
+            ("ID=\"rhel\"\nID_LIKE=\"fedora\"\n", None),
+            ("ID=nixos\n", None),
+            ("", None),
+        ] {
+            assert_eq!(install_command(os, false).as_deref(), want, "{os}");
+        }
+        assert_eq!(install_command("ID=debian", true).unwrap(), "apt-get update && apt-get install libsqlite3-0");
     }
 }

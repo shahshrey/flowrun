@@ -19,7 +19,7 @@ cargo build --release
 python3 -X utf8 -I conformance/test_cli.py
 ```
 
-Build before you run the conformance tests: they use `target/release/flowrun`, and an old binary gives wrong results. No test starts a real agent CLI or needs an API key. CI runs these three steps on Linux, macOS and Windows.
+Build before you run the conformance tests: they use `target/release/flowrun`, and an old binary gives wrong results. No test starts a real agent CLI or needs an API key. CI runs these three steps on Linux, macOS and Windows, and `sh conformance/first_run.sh <image>` (the first run in a clean container, needs Docker) on Linux.
 
 ## Rules
 

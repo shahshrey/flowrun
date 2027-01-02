@@ -73,9 +73,11 @@ run a flow that you did not write.
 ## Tests
 
 - `cargo test --release`: unit tests, including engine tests that run `tests/fake_agent.py`.
-- `cargo build --release`: needed before the next two commands.
+- `cargo build --release`: needed before the next three commands.
 - `python -X utf8 -I conformance/test_cli.py`: black-box tests that drive the release binary
   through its CLI only (set `FLOWRUN_CMD` to a JSON argv list to test another build).
+- `sh conformance/first_run.sh ubuntu:24.04`: the first run in a clean container without SQLite and agent CLIs
+  (Linux with Docker).
 - `python -X utf8 -I conformance/bench.py --out bench.json`: CLI benchmark.
 
 Python is only needed for the tests and for Python steps. Agents record their result with the
@@ -218,7 +220,7 @@ flowrun events <run id> [--n 50]
 flowrun done pass | retry <reason> | fail <reason>
 ```
 
-Exit codes: 0 passed, 1 failed or another error, 2 wrong usage, flow or config, 3 the run was aborted or
+Exit codes: 0 passed, 1 failed or another error, 2 wrong usage, flow or config, or a missing agent CLI, 3 the run was aborted or
 reached a limit and needs `resume --force`, 4 the run is busy.
 
 Run status: `creating`, `pending`, `running`, `passed`, `failed`, `aborted`, `skipped` (an item that was not started).

@@ -27,3 +27,6 @@ jobs:
         run: cargo build --release
       - name: CLI conformance tests
         run: python -X utf8 -I conformance/test_cli.py
+      - name: First run in a clean container
+        if: runner.os == 'Linux'
+        run: sh conformance/first_run.sh "ubuntu:$(. /etc/os-release && echo "$VERSION_ID")"
