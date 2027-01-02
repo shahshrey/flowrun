@@ -1,16 +1,16 @@
 //! Steps that outlive flowrun. Windows ends them with flowrun (Job Objects); on Linux and macOS a
 //! killed flowrun leaves them running, so the next runner must end them before it starts anything.
 //!
-//! Every process that run_process starts has a record next to its log while it runs:
-//! `logs/<log name>.<token>.proc` with the lines token, boot id, step, process id, start time.
+//! Every process that run_process starts has a record next to its log while it runs: `logs/<token>.proc` with the lines token, boot id, step, process id, start time.
 //! On Linux and macOS the child writes its own process id before it becomes the command, and on
 //! Windows it is still suspended then, so nothing ever runs without a record.
 //!
 //! A process id alone proves nothing, because it can be used again. A process is ours only if its
-//! start time is the recorded one or if it carries our random token in its environment. One such
-//! process proves its whole group, since a group's id is not used again while the group has a member.
+//! start time is the recorded one or if it carries our random token in its environment, which
+//! everything it starts inherits. One such process in the recorded group proves the whole group, since
+//! a group's id is not used again while the group has a member.
 use crate::err::{Error, R};
-use crate::pyfmt::{uuid4, with_suffix};
+use crate::pyfmt::uuid4;
 use crate::sys;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -21,16 +21,24 @@ pub const TOKEN: &str = "FLOW_PROC_ID";
 pub struct Record {
     path: PathBuf,
     file: File,
-    pub token: String,
+    token: String,
 }
 
 impl Record {
     pub fn create(log_path: &Path, step: &str) -> R<Record> {
         let token = uuid4();
-        let path = with_suffix(log_path, &format!(".{token}.proc"));
+        let path = log_path.with_file_name(format!("{token}.proc"));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
         file.write_all(format!("{token}\n{}\n{step}\n", sys::boot_id()).as_bytes())?;
         Ok(Record { path, file, token })
+    }
+
+    /// The value of TOKEN for the process.
+    pub fn env(&self) -> String {
+        match std::env::var(TOKEN) {
+            Ok(outer) if !outer.is_empty() => format!("{outer}/{}", self.token),
+            _ => self.token.clone(),
+        }
     }
 
     /// The same open file, to write the process id from the child.
@@ -109,6 +117,13 @@ fn end(s: &Saved) -> Result<bool, Vec<u32>> {
     }
 }
 
+/// An entry of a process's environment names our token. A flowrun inside a step adds its own token
+/// after the one it got, so the outer run also knows what the inner one started.
+#[cfg(unix)]
+fn carries(entry: &[u8], token: &str) -> bool {
+    entry.strip_prefix(TOKEN.as_bytes()).and_then(|v| v.strip_prefix(b"=")).is_some_and(|v| v.split(|c| *c == b'/').any(|t| t == token.as_bytes()))
+}
+
 /// Ok(true): it was alive and has ended. Err: these processes are still alive.
 #[cfg(unix)]
 fn end(s: &Saved) -> Result<bool, Vec<u32>> {
@@ -116,30 +131,48 @@ fn end(s: &Saved) -> Result<bool, Vec<u32>> {
     if s.boot != sys::boot_id() {
         return Ok(false); // the computer was restarted
     }
-    let token = format!("{TOKEN}={}", s.token);
     let mut ours = vec![(s.pid, s.start.clone())];
     let begun = Instant::now();
     let mut asked: Option<Instant> = None;
+    let mut quiet = 0;
     loop {
-        let live = sys::group_members(s.pid);
-        // another process has the id of our first one: our group had ended before that
-        let reused = !s.start.is_empty() && live.iter().any(|(pid, start)| *pid == s.pid && !start.is_empty() && *start != s.start);
-        if live.is_empty() || reused {
-            return Ok(asked.is_some());
+        let mut group = sys::group_members(s.pid);
+        if !s.start.is_empty() && group.iter().any(|(pid, start)| *pid == s.pid && !start.is_empty() && *start != s.start) {
+            group.clear(); // another process has the id of our first one: our group had ended before that
         }
-        if live.iter().any(|m| (!m.1.is_empty() && ours.contains(m)) || sys::has_env(m.0, &token)) {
-            ours.extend(live.iter().cloned());
-            match asked {
-                None => {
-                    sys::killpg(s.pid, 15); // SIGTERM first, as for a step that is stopped
-                    asked = Some(Instant::now());
+        // also what moved to a group or session of its own, as `timeout` and the tools of an agent do
+        let carriers = sys::find_by_env(&|e| carries(e, &s.token));
+        let strays: Vec<u32> = carriers.iter().copied().filter(|p| !group.iter().any(|m| m.0 == *p)).collect();
+        if group.is_empty() && strays.is_empty() {
+            quiet += 1;
+            if quiet == 2 {
+                return Ok(asked.is_some()); // looked twice: a process has no environment for a moment when it becomes a new program
+            }
+        } else {
+            quiet = 0;
+        }
+        let proven = group.iter().any(|m| (!m.1.is_empty() && ours.contains(m)) || carriers.contains(&m.0));
+        if proven {
+            ours.extend(group.iter().cloned());
+        }
+        if proven || !strays.is_empty() {
+            let sig = match asked {
+                None => 15, // SIGTERM first, as for a step that is stopped
+                Some(t) if t.elapsed() >= Duration::from_secs(1) => 9,
+                Some(_) => 0,
+            };
+            asked.get_or_insert_with(Instant::now);
+            if sig != 0 {
+                if proven {
+                    sys::killpg(s.pid, sig);
                 }
-                Some(t) if t.elapsed() >= Duration::from_secs(1) => sys::killpg(s.pid, 9),
-                Some(_) => {}
+                for p in &strays {
+                    sys::kill_one(*p, sig);
+                }
             }
         }
         if begun.elapsed().as_secs_f64() > crate::agents::KILL_WAIT {
-            return Err(live.into_iter().map(|m| m.0).collect());
+            return Err(group.into_iter().map(|m| m.0).chain(strays).collect());
         }
         std::thread::sleep(Duration::from_millis(20));
     }

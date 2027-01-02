@@ -256,7 +256,8 @@ fn detach(args: &[String], log_dir: &Path, run_id: &str) -> Result<(u32, PathBuf
     let exe = std::env::current_exe()?;
     let mut c = std::process::Command::new(exe);
     c.args(args).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log)
-        .env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        .env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
+        .env_remove(leftover::TOKEN); // started inside a step, it still is a run of its own
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

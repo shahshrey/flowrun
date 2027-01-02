@@ -1362,7 +1362,8 @@ class AbortResume(Base):
                                  "the leftover of the killed run was alive beside the resumed step")
 
     def test_resume_ends_what_a_dead_leftover_left_behind(self):
-        """The command itself is gone when the run is resumed, but a process it started is not."""
+        """The command itself is gone when the run is resumed, but two processes it started are not:
+        one in its process group, and one in a session of its own, like the tools of an agent."""
         cmd = self.pyscript("cmd", """
             import os, subprocess, sys, time
             out = os.path.join(os.environ["RUN_DIR"], "out.txt")
@@ -1372,6 +1373,7 @@ class AbortResume(Base):
                 sys.exit(0)
             code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
             subprocess.Popen([sys.executable, "-c", code, out])
+            subprocess.Popen([sys.executable, "-c", code, out], start_new_session=True)
             open(out + ".started", "w").write(str(os.getpid()))
             while not os.path.exists(out + ".leave"):
                 time.sleep(0.05)
@@ -1392,6 +1394,49 @@ class AbortResume(Base):
         p = self.cli("resume", "r")
         self.assertEqual(p.returncode, 0, p.out)
         self.assertEqual((run / "out.txt").read_text(encoding="utf-8").split(), ["second"])
+
+    def test_resume_ends_a_run_inside_the_step_but_not_a_detached_one(self):
+        work = self.pyscript("work", """
+            import os, signal, sys, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            out = os.path.join(os.environ["FLOW_HOME"], sys.argv[1])
+            open(out + ".started", "w").close()
+            time.sleep(10)
+            open(out, "w").close()
+        """)
+        outer = self.pyscript("outer", """
+            import os, subprocess, sys, time
+            if os.path.exists(os.path.join(os.environ["FLOW_HOME"], "inner.started")):
+                time.sleep(12)
+                sys.exit(0)
+            subprocess.run([os.environ["FLOWRUN"], "start", "work", "--var", "out=free", "--run-id", "free", "--detach"], check=True)
+            subprocess.run([os.environ["FLOWRUN"], "start", "work", "--var", "out=inner", "--run-id", "inner"])
+        """)
+        self.flow("work", f"""
+            flow = "work"
+            [vars]
+            out = ""
+            [[steps]]
+            id = "w"
+            [steps.run]
+            command = ["{work}", "{{{{out}}}}"]
+        """)
+        self.flow("outer", f"""
+            flow = "outer"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{outer}"]
+        """)
+        pid = self.detached_pid(self.start("outer", "r", "--detach"))
+        self.wait_for(lambda: all((self.home / f"{x}.started").exists() for x in ("free", "inner")), 30, "both inner runs started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertFalse((self.home / "inner").exists(), "the run inside the step was alive beside the resumed step")
+        if os.name != "nt":  # there, a detached run inside a step ends with the step's Job Object
+            self.assertEqual(self.wait_run("free"), "passed")
+            self.assertTrue((self.home / "free").exists())
 
     def test_resume_of_finished_run_reruns_nothing(self):
         self.flow("s", f"""

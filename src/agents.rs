@@ -772,7 +772,7 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
         let step = env.iter().find(|(k, _)| k == "FLOW_STEP").map_or("?", |(_, v)| v.as_str());
         let rec = Record::create(log_path, step)?;
         let mut c = Command::new(&exe);
-        c.args(&cmd[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).env(TOKEN, &rec.token).current_dir(cwd)
+        c.args(&cmd[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).env(TOKEN, rec.env()).current_dir(cwd)
             .stdin(match stdin {
                 Some(f) => Stdio::from(f),
                 None => Stdio::null(),

@@ -435,21 +435,43 @@ pub fn killpg(pgid: u32, sig: i32) {
     }
 }
 
+#[cfg(unix)]
+pub fn kill_one(pid: u32, sig: i32) {
+    if pid > 1 {
+        unsafe {
+            kill(pid as i32, sig);
+        }
+    }
+}
+
 /// The processes of a group that still run (no zombies) as (process id, start time). The start time
-/// is "" when this user may not read it.
+/// is "" when this user may not read it. A group that exists but shows no process counts as one
+/// process with an unknown start time.
 #[cfg(unix)]
 pub fn group_members(pgid: u32) -> Vec<(u32, String)> {
     const ESRCH: i32 = 3;
-    if unsafe { kill(-(pgid as i32), 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+    let gone = || unsafe { kill(-(pgid as i32), 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH);
+    if gone() {
         return vec![];
     }
-    procs::group(pgid)
+    let all = procs::group(pgid);
+    if all.is_empty() && !gone() {
+        return vec![(pgid, String::new())];
+    }
+    all.into_iter().filter(|m| m.2).map(|m| (m.0, m.1)).collect()
+}
+
+/// The processes that started with an environment entry for which `f` is true, as far as this user may
+/// read it. macOS hides the environment of its own programs, such as /bin/sh.
+#[cfg(unix)]
+pub fn find_by_env(f: &dyn Fn(&[u8]) -> bool) -> Vec<u32> {
+    procs::all().into_iter().filter(|p| procs::environ(*p).split(|c| *c == 0).any(f)).collect()
 }
 
 #[cfg(unix)]
-pub use procs::{boot_id, has_env, start_time};
+pub use procs::{boot_id, start_time};
 
-/// /proc. A system without it reports each living group as one process with an unknown start time.
+/// /proc.
 #[cfg(all(unix, not(target_os = "macos")))]
 mod procs {
     pub fn boot_id() -> String {
@@ -468,24 +490,31 @@ mod procs {
         stat(&pid.to_string()).map(|s| s.2).unwrap_or_default()
     }
 
-    pub fn group(pgid: u32) -> Vec<(u32, String)> {
-        let unknown = || vec![(pgid, String::new())];
-        if stat("self").is_none() {
-            return unknown();
-        }
-        let Ok(dir) = std::fs::read_dir("/proc") else { return unknown() };
+    /// A process whose first thread has ended looks like a zombie while its other threads still run.
+    fn alive(pid: &str, state: &str) -> bool {
+        let ended = |s: &str| matches!(s, "Z" | "X");
+        !ended(state) || std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|d| {
+            d.flatten().any(|t| stat(&format!("{pid}/task/{}", t.file_name().to_string_lossy())).is_some_and(|s| !ended(&s.0)))
+        })
+    }
+
+    pub fn all() -> Vec<u32> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
+    }
+
+    /// (process id, start time, still runs)
+    pub fn group(pgid: u32) -> Vec<(u32, String, bool)> {
         let want = pgid.to_string();
-        dir.filter_map(|e| {
-            let name = e.ok()?.file_name().into_string().ok()?;
-            let pid: u32 = name.parse().ok()?;
+        all().into_iter().filter_map(|pid| {
+            let name = pid.to_string();
             let (state, group, start) = stat(&name)?;
-            (group == want && !matches!(state.as_str(), "Z" | "X")).then_some((pid, start))
+            (group == want).then(|| (pid, start, alive(&name, &state)))
         }).collect()
     }
 
-    /// The process started with this NAME=value in its environment.
-    pub fn has_env(pid: u32, entry: &str) -> bool {
-        std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|b| b.split(|c| *c == 0).any(|e| e == entry.as_bytes()))
+    pub fn environ(pid: u32) -> Vec<u8> {
+        std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default()
     }
 }
 
@@ -500,6 +529,7 @@ mod procs {
         fn sysctl(name: *mut i32, n: u32, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> i32;
         fn sysctlbyname(name: *const u8, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> i32;
     }
+    const PROC_ALL_PIDS: u32 = 1;
     const PROC_PGRP_ONLY: u32 = 2;
     const PROC_PIDTBSDINFO: i32 = 3;
     const CTL_KERN: i32 = 1;
@@ -531,42 +561,58 @@ mod procs {
         start(pid).unwrap_or_default()
     }
 
-    pub fn group(pgid: u32) -> Vec<(u32, String)> {
-        let mut pids = vec![0i32; 1024];
-        let n = loop {
+    /// Empty also when it fails.
+    fn list(kind: u32, info: u32) -> Vec<u32> {
+        let mut pids = vec![0i32; 4096];
+        loop {
             let size = (pids.len() * 4) as i32;
-            let got = unsafe { proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), size) };
-            if got < 0 {
-                return vec![(pgid, String::new())];
-            }
+            let got = unsafe { proc_listpids(kind, info, pids.as_mut_ptr().cast(), size) };
             if got < size {
-                break got as usize / 4;
+                pids.truncate(got.max(0) as usize / 4);
+                return pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect();
             }
             pids.resize(pids.len() * 2, 0);
-        };
-        pids[..n].iter().filter(|p| **p > 0).filter_map(|p| match start(*p as u32) {
-            Ok(s) => Some((*p as u32, s)),
-            Err(ESRCH) => None,
-            Err(_) => Some((*p as u32, String::new())),
+        }
+    }
+
+    pub fn all() -> Vec<u32> {
+        list(PROC_ALL_PIDS, 0)
+    }
+
+    /// (process id, start time, still runs)
+    pub fn group(pgid: u32) -> Vec<(u32, String, bool)> {
+        list(PROC_PGRP_ONLY, pgid).into_iter().map(|p| match start(p) {
+            Ok(s) => (p, s, true),
+            Err(e) => (p, String::new(), e != ESRCH),
         }).collect()
     }
 
-    /// The process started with this NAME=value in its environment. macOS hides the environment of
-    /// its own programs, such as /bin/sh.
-    pub fn has_env(pid: u32, entry: &str) -> bool {
+    pub fn environ(pid: u32) -> Vec<u8> {
         unsafe {
             let mut max = 0i32;
             let mut n = std::mem::size_of::<i32>();
             if sysctl([CTL_KERN, KERN_ARGMAX].as_mut_ptr(), 2, (&mut max as *mut i32).cast(), &mut n, std::ptr::null_mut(), 0) != 0 {
-                return false;
+                return vec![];
             }
             let mut b = vec![0u8; max.max(0) as usize];
             let mut n = b.len();
             if sysctl([CTL_KERN, KERN_PROCARGS2, pid as i32].as_mut_ptr(), 3, b.as_mut_ptr().cast(), &mut n, std::ptr::null_mut(), 0) != 0 {
-                return false;
+                return vec![];
             }
-            b[..n].split(|c| *c == 0).any(|e| e == entry.as_bytes())
+            b.truncate(n);
+            after_args(&b).unwrap_or_default().to_vec()
         }
+    }
+
+    /// The layout is: number of arguments, program path, zeros, arguments, environment.
+    fn after_args(b: &[u8]) -> Option<&[u8]> {
+        let argc = i32::from_ne_bytes(b.get(..4)?.try_into().ok()?);
+        let mut at = 4 + b[4..].iter().position(|c| *c == 0)?;
+        at += b[at..].iter().position(|c| *c != 0)?;
+        for _ in 0..argc {
+            at += b[at..].iter().position(|c| *c == 0)? + 1;
+        }
+        b.get(at..)
     }
 }
 
