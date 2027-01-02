@@ -85,8 +85,8 @@ binary itself, `"$FLOWRUN" done pass` (see below).
 
 ## Examples
 
-`flows/` holds `hello`, `review-loop` and `batch` (+ `batch-item`), with roles in `agents/`
-and helper scripts in `checks/` and `scripts/`:
+In a clone of this repository, `flows/` holds `hello`, `review-loop` and `batch` (+ `batch-item`), with
+roles in `agents/` and helper scripts in `checks/` and `scripts/`. After `cargo build --release`:
 
 ```bash
 target/release/flowrun show hello
@@ -96,9 +96,11 @@ target/release/flowrun show batch
 
 ## Flow format (`flows/<name>.toml`)
 
+`flowrun init` creates this flow. Run it with `flowrun start review-loop --var topic=tides`.
+
 ```toml
 flow = "review-loop"
-description = "Draft a short explainer on {{topic}} and revise until approved"
+description = "Draft a short explainer on {{topic}}, revise it until approved, then sum it up"
 
 [vars.topic]
 description = "What the explainer is about"
@@ -114,6 +116,12 @@ prompt = "Write a 150-250 word explainer on {{topic}} to $RUN_DIR/explainer.md."
 agent = "reviewer"     # a fresh session judges every attempt
 prompt = "Is $RUN_DIR/explainer.md accurate and clear without prior knowledge?"
 max_attempts = 3
+
+[[steps]]
+id = "summarize"
+after = ["write"]      # starts only after the reviewer approved
+agent = "writer"
+prompt = "Sum up $RUN_DIR/explainer.md in one sentence. Write it to $RUN_DIR/summary.md."
 ```
 
 Key step fields:
@@ -199,7 +207,7 @@ model. To change that, add `[decisions]` to `agents/agents.toml`:
 ```toml
 [decisions]
 provider = "command"               # or "copilot", with an optional model = "<decision model id>"
-command = ["scripts/decide.py"]
+command = ["scripts/decide.py"]    # a script that you write
 ```
 
 The command reads `{"question": "...", "choices": [], "input": "..."}` from stdin and prints
@@ -228,6 +236,8 @@ Step status: `pending`, `running`, `passed`, `soft_failed`, `failed`, `skipped`,
 
 `resume` continues an interrupted run where it stopped. It does not repeat failed steps.
 
+When a run passes, `start` and `resume` end with the files that its steps left in the run directory (for a batch, also those of its items).
+
 Environment variables:
 - `FLOW_HOME`, `FLOW_CONFIG`, `FLOW_FLOWS_DIR`, `FLOW_AGENTS_DIR`, `FLOW_RUNS_ROOT`, `FLOW_PROVIDER`,
   `FLOW_AGENT_COMMAND` (a JSON list, for the `command` provider), `FLOW_ALLOW_UNCONTAINED`
@@ -252,12 +262,13 @@ Optional `<FLOW_HOME>/flowrun.toml` (or `FLOW_CONFIG`):
 flows_dir = "flows"              # relative to FLOW_HOME; FLOW_FLOWS_DIR still wins
 agents_dir = "agents"            # FLOW_AGENTS_DIR still wins
 runs_root = "flow-runs"          # FLOW_RUNS_ROOT still wins
-python = "/usr/bin/python3"      # $PY / {{py}}; FLOW_PYTHON still wins
-provider = "codex"               # see the provider precedence above
 max_parallel = 4                 # agents and decisions at the same time, over all steps
-protocol_file = "agents/PROTOCOL.md"  # your own file instead of the "How this step works" text
-inherit_env = ["PATH", "HOME"]   # pass only these inherited variables to steps
 clear_env = ["GITHUB_TOKEN"]     # removed from every step's inherited env
+# These depend on your system, or on a file that you write:
+# provider = "codex"             # see the provider precedence above
+# python = "/usr/bin/python3"    # $PY / {{py}}; FLOW_PYTHON still wins
+# protocol_file = "agents/PROTOCOL.md"  # your own file instead of the "How this step works" text
+# inherit_env = ["PATH", "HOME"] # pass only these inherited variables to steps
 [vars]                           # extra placeholders for every flow
 notes = "{{home}}/notes"
 [env]                            # extra env vars for every step (agents, commands, checks)

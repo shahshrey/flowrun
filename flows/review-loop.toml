@@ -1,5 +1,5 @@
 flow = "review-loop"
-description = "Write a short explainer on {{topic}} and revise it until an independent reviewer approves"
+description = "Draft a short explainer on {{topic}}, revise it until approved, then sum it up"
 
 [vars.topic]
 description = "What the explainer is about"
@@ -7,16 +7,17 @@ required = true
 
 [[steps]]
 id = "write"
-title = "Write (or revise) the explainer"
 agent = "writer"
-# Same thread: every attempt resumes the writer's previous conversation.
-thread = "explainer"
-prompt = """
-Write a 150-250 word explainer on {{topic}} for a newcomer into $RUN_DIR/explainer.md.
-"""
+thread = "explainer"   # each attempt continues the writer's conversation
+prompt = "Write a 150-250 word explainer on {{topic}} to $RUN_DIR/explainer.md."
 
-# A fresh reviewer session judges every attempt. When it rejects, its issues go to the writer.
 [steps.check]
-agent = "reviewer"
-prompt = "Is $RUN_DIR/explainer.md accurate, 150-250 words, and clear without prior knowledge?"
+agent = "reviewer"     # a fresh session judges every attempt
+prompt = "Is $RUN_DIR/explainer.md accurate and clear without prior knowledge?"
 max_attempts = 3
+
+[[steps]]
+id = "summarize"
+after = ["write"]      # starts only after the reviewer approved
+agent = "writer"
+prompt = "Sum up $RUN_DIR/explainer.md in one sentence. Write it to $RUN_DIR/summary.md."
