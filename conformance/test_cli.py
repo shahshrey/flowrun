@@ -1304,6 +1304,95 @@ class AbortResume(Base):
         self.assertNotIn("EDITED-TEXT", c[1]["prompt"])
         self.assertEqual(self.final("r")["status"], "passed")
 
+    def test_resume_never_runs_beside_a_leftover(self):
+        """The first try of each step would write "first" after 10 s. The second writes "second" and
+        outlasts that moment, so a leftover that is still alive adds its "first"."""
+        cmd = self.pyscript("cmd", """
+            import os, time
+            out = os.path.join(os.environ["RUN_DIR"], "cmd.txt")
+            started = out + ".started"
+            again = os.path.exists(started)
+            open(started, "w").close()
+            if again:
+                open(out, "a").write("second\\n")
+            time.sleep(12 if again else 10)
+            if not again:
+                open(out, "a").write("first\\n")
+        """)
+        self.flow("lo", f"""
+            flow = "lo"
+            [[steps]]
+            id = "done"
+            {AGENT}
+            [[steps]]
+            id = "agent"
+            after = ["done"]
+            {AGENT}
+            [[steps]]
+            id = "cmd"
+            after = ["done"]
+            [steps.run]
+            command = ["{cmd}"]
+            [[steps]]
+            id = "batch"
+            after = ["done"]
+            [steps.for_each]
+            flow = "item"
+            items = "{self.home.as_posix()}/items.json"
+        """)
+        self.flow("item", f"""
+            flow = "item"
+            [[steps]]
+            id = "item"
+            {AGENT}
+        """)
+        (self.home / "items.json").write_text("[1]", encoding="utf-8")
+        self.plan({step: [{"sleep": 10, "append": {f"{step}.txt": "first\n"}},
+                          {"append": {f"{step}.txt": "second\n"}, "sleep_after": 12}] for step in ("agent", "item")})
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("lo", "r", "--detach"))
+        self.wait_for(lambda: self.calls("agent") and self.calls("item") and (run / "cmd.txt.started").exists(), 30, "all steps started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(len(self.calls("done")), 1, "finished steps are not repeated")
+        for step, d in (("agent", run), ("cmd", run), ("item", self.runs / "r.1")):
+            with self.subTest(step=step):
+                self.assertEqual((d / f"{step}.txt").read_text(encoding="utf-8").split(), ["second"],
+                                 "the leftover of the killed run was alive beside the resumed step")
+
+    def test_resume_ends_what_a_dead_leftover_left_behind(self):
+        """The command itself is gone when the run is resumed, but a process it started is not."""
+        cmd = self.pyscript("cmd", """
+            import os, subprocess, sys, time
+            out = os.path.join(os.environ["RUN_DIR"], "out.txt")
+            if os.path.exists(out + ".started"):
+                open(out, "a").write("second\\n")
+                time.sleep(12)
+                sys.exit(0)
+            code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+            subprocess.Popen([sys.executable, "-c", code, out])
+            open(out + ".started", "w").write(str(os.getpid()))
+            while not os.path.exists(out + ".leave"):
+                time.sleep(0.05)
+        """)
+        self.flow("gc", f"""
+            flow = "gc"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{cmd}"]
+        """)
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("gc", "r", "--detach"))
+        self.wait_for(lambda: (run / "out.txt.started").exists() and (run / "out.txt.started").read_text(), 30, "the command started")
+        crash(pid)
+        (run / "out.txt.leave").touch()
+        time.sleep(1.0)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual((run / "out.txt").read_text(encoding="utf-8").split(), ["second"])
+
     def test_resume_of_finished_run_reruns_nothing(self):
         self.flow("s", f"""
             flow = "s"

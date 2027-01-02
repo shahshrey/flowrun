@@ -727,6 +727,7 @@ impl Engine {
         if let Some(r) = st.run(rid)? {
             Self::refuse_creating(&r)?; // re-read under the lock: nothing changed yet
         }
+        self.end_leftovers(rid, run_dir)?;
         if let Some(p) = self.forced_provider() {
             st.set_forced_provider(rid, p)?;
         }
@@ -793,6 +794,19 @@ impl Engine {
         self.write_status(rid, run_dir)?;
         self.say(&format!("{rid}: {status}{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") }));
         Ok(status)
+    }
+
+    /// A runner that was killed can leave agents and commands running. End them, also those of the
+    /// runs below this one, before anything starts.
+    fn end_leftovers(&self, rid: &str, run_dir: &Path) -> R<()> {
+        for (step, pid) in crate::leftover::end_all(&run_dir.join("logs"))? {
+            self.st().event_j(rid, Some(&step), "leftover_ended", &json!({"pid": pid}))?;
+            self.say(&format!("{rid} {step}: ended what was still running from before flowrun stopped (pid {pid})"));
+        }
+        for c in self.st().children_of(rid)? {
+            self.end_leftovers(&c.id, Path::new(&c.run_dir))?;
+        }
+        Ok(())
     }
 
     fn write_status(&self, rid: &str, run_dir: &Path) -> R<()> {

@@ -226,6 +226,11 @@ Step status: `pending`, `running`, `passed`, `soft_failed`, `failed`, `skipped`,
 
 `resume` continues an interrupted run where it stopped. It does not repeat failed steps.
 
+If flowrun itself was killed (`kill -9`, out of memory), Windows ends its agents and commands with it. On
+Linux and macOS they run on, so `resume` first ends them, and only then starts a step. It ends only processes
+that it can prove to be its own. If one stays alive or is in doubt, `resume` starts nothing, names it and exits
+with code 4. A process that left its step's process group (a daemon) is not found.
+
 Environment variables:
 - `FLOW_HOME`, `FLOW_CONFIG`, `FLOW_FLOWS_DIR`, `FLOW_AGENTS_DIR`, `FLOW_RUNS_ROOT`, `FLOW_PROVIDER`,
   `FLOW_AGENT_COMMAND` (a JSON list, for the `command` provider), `FLOW_ALLOW_UNCONTAINED`
@@ -239,7 +244,7 @@ Environment variables:
   `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).
 
 Every step receives `FLOW_HOME`, `RUN_DIR` (forward slashes), `FLOW_RUN_DIR` (native path),
-`RUN_JSON` (`$RUN_DIR/run.json`, a file for your own steps; flowrun does not create it), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, and `FLOW_STEP`. Check scripts also
+`RUN_JSON` (`$RUN_DIR/run.json`, a file for your own steps; flowrun does not create it), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, `FLOW_STEP`, and `FLOW_PROC_ID` (by which `resume` knows its own processes). Check scripts also
 receive `FLOW_ITERATION` (attempt number).
 
 ### Per-home config: `flowrun.toml`
@@ -290,8 +295,9 @@ It writes `{"outcome": ...}` JSON to `$FLOW_OUTCOME` and needs no Python.
 | `engine.rs` | Scheduler, attempts, checks, loops, groups, `for_each`, abort, limits, resume |
 | `homecfg.rs` | Optional `flowrun.toml` per-home config |
 | `lock.rs` | Exclusive run lock (`LockFileEx` / `flock`) |
+| `leftover.rs` | Records of running processes; ends what a killed flowrun left running |
 | `sqlite.rs` | The OS SQLite library, loaded at runtime via FFI |
-| `sys.rs` | OS layer: Job Objects, signals, sessions, waits, file locks |
+| `sys.rs` | OS layer: Job Objects, process groups, signals, sessions, waits, file locks |
 | `pyfmt.rs` | Stable JSON formatting, repr, path helpers |
 | `regex.rs` | Built-in regex engine for var `pattern` validation |
 | `sha256.rs` | `for_each` manifests and verify stamps |

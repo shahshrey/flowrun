@@ -15,6 +15,7 @@ mod engine_tests;
 mod err;
 mod flow;
 mod homecfg;
+mod leftover;
 mod lock;
 mod pyfmt;
 mod regex;
