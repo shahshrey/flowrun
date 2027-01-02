@@ -7,6 +7,7 @@
 //! Every child runs in its own kill-on-close Job Object (Windows), created CREATE_SUSPENDED,
 //! assigned, then resumed; fail closed (ContainmentError) unless FLOW_ALLOW_UNCONTAINED=1.
 use crate::err::{Error, R};
+use crate::leftover::{Record, TOKEN};
 use crate::pyfmt::{self, head, read_text_lossy, repr, tail, tail_bytes, with_suffix};
 use serde_json::Value as J;
 use std::collections::HashMap;
@@ -668,18 +669,6 @@ pub fn wait_timeout(child: &mut Child, secs: f64) -> Option<i64> {
     }
 }
 
-#[cfg(unix)]
-fn killpg(pid: u32, sig: i32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    if pid > 0 {
-        unsafe {
-            kill(-(pid as i32), sig);
-        }
-    }
-}
-
 /// Kill proc and its children, bounded: TerminateJobObject/taskkill on Windows; SIGTERM then SIGKILL to -pgid on Unix.
 pub fn kill_tree(p: &mut Proc) {
     #[cfg(windows)]
@@ -704,6 +693,7 @@ pub fn kill_tree(p: &mut Proc) {
     }
     #[cfg(unix)]
     {
+        use crate::sys::killpg;
         let pgid = p.child.id();
         killpg(pgid, 15); // SIGTERM first for graceful shutdown
         if wait_timeout(&mut p.child, 1.0).is_none() {
@@ -721,7 +711,8 @@ pub fn kill_tree(p: &mut Proc) {
 }
 
 /// Spawn with the whole process tree contained (Windows Job Object; POSIX: own process group).
-pub fn popen_contained(mut cmd: Command) -> R<Proc> {
+/// The process is in `rec` before it runs: see leftover.rs.
+pub fn popen_contained(mut cmd: Command, rec: &Record) -> R<Proc> {
     #[cfg(windows)]
     {
         use crate::sys::{win, Job};
@@ -753,6 +744,10 @@ pub fn popen_contained(mut cmd: Command) -> R<Proc> {
                 }
             }
         }
+        if let Err(e) = rec.line(&format!("{}\n{}", child.id(), crate::sys::start_of(h))) {
+            let _ = child.kill(); // still suspended: it never ran
+            return Err(e.into());
+        }
         if !crate::sys::resume_process(h) {
             match &job {
                 Some(j) => {
@@ -769,7 +764,13 @@ pub fn popen_contained(mut cmd: Command) -> R<Proc> {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        let f = rec.handle()?;
+        // SAFETY: between fork and exec, this only calls getpid and write
+        unsafe {
+            cmd.pre_exec(move || writeln!(&f, "{}", std::process::id()));
+        }
         let child = cmd.spawn().map_err(|e| spawn_error(&e))?;
+        let _ = rec.line(&crate::sys::start_time(child.id())); // without it, the token still proves the process
         Ok(Proc { child, job: None })
     }
 }
@@ -832,21 +833,26 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
     let result = (|| -> R<ProcResult> {
         let out = File::create(&out_path)?;
         let err = File::create(&err_path)?;
+        let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let check = if var("FLOW_ITERATION").is_some() { ".check" } else { "" }; // as the reviewer's own path
+        let rec = Record::create(log_path, &format!("{}{check}", var("FLOW_STEP").unwrap_or("?")))?;
         let mut c = Command::new(&exe);
-        c.args(&cmd[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd)
+        c.args(&cmd[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v))).env(TOKEN, rec.env()).current_dir(cwd)
             .stdin(match stdin {
                 Some(f) => Stdio::from(f),
                 None => Stdio::null(),
             })
             .stdout(out)
             .stderr(err);
-        let mut p = match popen_contained(c) {
+        let mut p = match popen_contained(c, &rec) {
             Ok(p) => p,
-            Err(e @ Error::Containment(_)) => {
-                append(log_path, format!("=== not run: {e}\n").as_bytes());
+            Err(e) => {
+                rec.remove();
+                if matches!(e, Error::Containment(_)) {
+                    append(log_path, format!("=== not run: {e}\n").as_bytes());
+                }
                 return Err(e);
             }
-            Err(e) => return Err(e),
         };
         let start = Instant::now();
         let deadline = start + Duration::from_secs_f64(timeout.max(0.0));
@@ -894,7 +900,10 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
             kill_tree(&mut p);
         } else {
             #[cfg(unix)]
-            killpg(p.child.id(), 9);
+            crate::sys::killpg(p.child.id(), 9);
+        }
+        if matches!(p.child.try_wait(), Ok(Some(_))) {
+            rec.close(p.child.id());
         }
         drop(p); // closes the job handle (KILL_ON_JOB_CLOSE)
         let stdout = read_text_lossy(&out_path).unwrap_or_default();

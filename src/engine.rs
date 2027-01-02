@@ -742,6 +742,7 @@ impl Engine {
         if let Some(r) = st.run(rid)? {
             Self::refuse_creating(&r)?; // re-read under the lock: nothing changed yet
         }
+        self.end_leftovers(rid, run_dir)?;
         if let Some(p) = self.forced_provider() {
             st.set_forced_provider(rid, p)?;
         }
@@ -808,6 +809,29 @@ impl Engine {
         self.write_status(rid, run_dir)?;
         self.say(&format!("{rid}: {status}{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") }));
         Ok(status)
+    }
+
+    /// A runner that was killed can leave agents and commands running. End them, also those of the
+    /// runs below this one, before anything starts.
+    fn end_leftovers(&self, rid: &str, run_dir: &Path) -> R<()> {
+        self.tell_ended(rid, crate::leftover::end_interrupted(&run_dir.join("logs"))?)?;
+        for c in self.st().children_of(rid)? {
+            self.end_leftovers(&c.id, Path::new(&c.run_dir))?;
+        }
+        Ok(())
+    }
+
+    /// This work starts again: end what it left in the background before the run was resumed.
+    fn end_old(&self, rid: &str, run_dir: &Path, work: &str) -> R<()> {
+        self.tell_ended(rid, crate::leftover::end_old(&run_dir.join("logs"), work)?)
+    }
+
+    fn tell_ended(&self, rid: &str, ended: Vec<(String, u32)>) -> R<()> {
+        for (step, pid) in ended {
+            self.st().event_j(rid, Some(&step), "leftover_ended", &json!({"pid": pid}))?;
+            self.say(&format!("{rid} {step}: ended what was still running from before flowrun stopped (pid {pid})"));
+        }
+        Ok(())
     }
 
     fn write_status(&self, rid: &str, run_dir: &Path) -> R<()> {
@@ -1064,6 +1088,13 @@ impl Engine {
     fn run_step_safe(&self, rid: &str, run_dir: &Path, s: &Step, prefix: &str, feedback: &str) -> R<()> {
         let path = format!("{prefix}{}", s.id);
         let r = self.render_step(rid, s, prefix).and_then(|s| self.run_step(rid, run_dir, &s, prefix, feedback));
+        if let Err(Error::LockHeld(m)) = &r {
+            // end_old could not clear the way: stop the run, so that a forced resume can still do this step
+            self.st().event(rid, Some(&path), "still_running", m)?;
+            self.say(&format!("{rid} {path}: {m}"));
+            self.st().abort_top(rid)?;
+            return self.finish(rid, &path, "skipped", &[F::Reason(self.stop_word(rid)?.into())]);
+        }
         if let Err(e) = r {
             let reason = if let Error::Missing(m) = e {
                 m
@@ -1159,6 +1190,10 @@ impl Engine {
             }
             let n = attempts_done + 1;
             let work_done = std::mem::take(&mut resume_check);
+            if !work_done {
+                self.end_old(rid, run_dir, &path)?;
+                self.end_old(rid, run_dir, &format!("{path}.check"))?;
+            }
             st.event_j(rid, Some(&path), if work_done { "check_resumed" } else { "attempt" }, &json!({"n": n}))?;
             let outcome = match s.kind() {
                 _ if work_done => Ok(pass()),
@@ -1429,6 +1464,7 @@ impl Engine {
     /// no verdict is tried again, without using up one of the step's attempts.
     fn check(&self, rid: &str, run_dir: &Path, s: &Step, path: &str, n: i64, abort: Option<&dyn Fn() -> bool>) -> R<Verdict> {
         let c = s.check.as_ref().unwrap();
+        self.end_old(rid, run_dir, &format!("{path}.check"))?; // a reviewer and a check script both run as this
         let aborted = || abort.is_some_and(|f| f());
         let retried = |part: &dyn Fn() -> R<Verdict>| -> R<Verdict> {
             let mut v = part()?;
@@ -1481,6 +1517,8 @@ impl Engine {
         if pystrip(&input).is_empty() {
             return Ok(Reply::BadInput(format!("{} is empty, so the question about it was not asked", q.input.as_deref().unwrap_or("the text"))));
         }
+        // in a check, it is recorded as the check's work: see leftover.rs
+        let n = tag.strip_prefix("check.").map(|n| ("FLOW_ITERATION", n.to_string()));
         let (mut cmd, stdin) = ag::decision_command(&self.decider, &q.question, &q.choices, &input);
         if self.decider.provider == "command" {
             cmd = self.resolve_cmd(&cmd);
@@ -1489,7 +1527,7 @@ impl Engine {
         let log = unique(&run_dir.join("logs").join(format!("{}.{tag}.decision.log", pyfmt::safe_name(path))));
         let r = {
             let _slot = self.global_sem.as_ref().map(|g| g.acquire(&|| abort.is_some_and(|f| f())));
-            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, &[]), run_dir, timeout, &log, abort).map_err(|e| match e {
+            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, n.as_slice()), run_dir, timeout, &log, abort).map_err(|e| match e {
                 Error::Missing(_) => Error::Missing(ag::decider_missing(&self.decider, &cmd[0])),
                 e => e,
             })?

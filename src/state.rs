@@ -500,6 +500,14 @@ impl State {
         Ok(())
     }
 
+    /// Abort the whole run that this run belongs to.
+    pub fn abort_top(&self, rid: &str) -> R<()> {
+        match self.chain(rid)?.last() {
+            Some((top, _)) => self.request_abort(top),
+            None => Ok(()),
+        }
+    }
+
     /// Forced resume: clear the abort flag on the run and every run below it.
     pub fn clear_abort(&self, rid: &str) -> R<()> {
         self.tx(|| {

@@ -236,6 +236,15 @@ Step status: `pending`, `running`, `passed`, `soft_failed`, `failed`, `skipped`,
 
 `resume` continues an interrupted run where it stopped. It does not repeat failed steps.
 
+If flowrun itself was killed (`kill -9`, out of memory), Windows ends its agents and commands with it (not
+with `FLOW_ALLOW_UNCONTAINED=1`). On Linux and macOS they run on, so `resume` first ends them, and only then
+starts a step. It ends only processes that it can prove to be its own. If one stays alive or is in doubt,
+`resume` starts nothing, names it and exits with code 4 (with `--detach`, the runner log says so). What a
+command left in the background on purpose, such as a server, goes on until a resumed run repeats its step (if
+it then cannot be ended, the run is aborted), and a run that a step started with `--detach` goes on in any
+case. A process is not found if it left its step's process group and its environment was cleared or cannot be
+read, as for programs that are part of macOS and programs that protect themselves from being read.
+
 When a run passes, `start` and `resume` end with the files that its steps left in the run directory (for a batch, also those of its items).
 
 Environment variables:
@@ -251,8 +260,8 @@ Environment variables:
   `python` / `python3` / `py` on PATH, skipping the WindowsApps stub).
 
 Every step receives `FLOW_HOME`, `RUN_DIR` (forward slashes), `FLOW_RUN_DIR` (native path),
-`RUN_JSON` (`$RUN_DIR/run.json`, a file for your own steps; flowrun does not create it), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, and `FLOW_STEP`. Check scripts also
-receive `FLOW_ITERATION` (attempt number).
+`RUN_JSON` (`$RUN_DIR/run.json`, a file for your own steps; flowrun does not create it), `PY`, `FLOWRUN`, `FLOW_RUN_ID`, `FLOW_STEP`, and `FLOW_PROC_ID` (by which `resume` knows its own processes). Check scripts, and
+a decision command in a check, also receive `FLOW_ITERATION` (attempt number).
 
 ### Per-home config: `flowrun.toml`
 
@@ -303,8 +312,9 @@ It writes `{"outcome": ...}` JSON to `$FLOW_OUTCOME` and needs no Python.
 | `engine.rs` | Scheduler, attempts, checks, loops, groups, `for_each`, abort, limits, resume |
 | `homecfg.rs` | Optional `flowrun.toml` per-home config |
 | `lock.rs` | Exclusive run lock (`LockFileEx` / `flock`) |
+| `leftover.rs` | Records of running processes; ends what a killed flowrun left running |
 | `sqlite.rs` | The OS SQLite library, loaded at runtime via FFI |
-| `sys.rs` | OS layer: Job Objects, signals, sessions, waits, file locks |
+| `sys.rs` | OS layer: Job Objects, process groups, signals, sessions, waits, file locks |
 | `pyfmt.rs` | Stable JSON formatting, repr, path helpers |
 | `regex.rs` | Built-in regex engine for var `pattern` validation |
 | `sha256.rs` | `for_each` manifests and verify stamps |

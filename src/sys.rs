@@ -70,6 +70,8 @@ pub mod win {
         pub fn TerminateProcess(process: Handle, code: u32) -> i32;
         pub fn CloseHandle(h: Handle) -> i32;
         pub fn GetLastError() -> u32;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        pub fn GetProcessTimes(h: Handle, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         pub fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
         pub fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
         pub fn LockFileEx(h: Handle, flags: u32, reserved: u32, lo: u32, hi: u32, ov: *mut Overlapped) -> i32;
@@ -87,6 +89,9 @@ pub mod win {
     pub const WAIT_OBJECT_0: u32 = 0;
     pub const WAIT_TIMEOUT: u32 = 0x102;
     pub const INFINITE: u32 = 0xFFFF_FFFF;
+    pub const PROCESS_TERMINATE: u32 = 1;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const SYNCHRONIZE: u32 = 0x10_0000;
     pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
     pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     pub const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -319,6 +324,41 @@ pub fn wait_handle(h: Handle, ms: u32) -> bool {
     unsafe { win::WaitForSingleObject(h, ms) == win::WAIT_OBJECT_0 }
 }
 
+/// When the process was created; "" if that is unknown. Two processes with one id never share it.
+#[cfg(windows)]
+pub fn start_of(h: Handle) -> String {
+    let (mut created, mut a, mut b, mut c) = (0u64, 0u64, 0u64, 0u64);
+    match unsafe { win::GetProcessTimes(h, &mut created, &mut a, &mut b, &mut c) } {
+        0 => String::new(),
+        _ => created.to_string(),
+    }
+}
+
+/// End the process with this id if it also has this start time. None: there is none (any more).
+/// Some(false): still there after `ms`. While the handle is open, the id cannot be used again.
+#[cfg(windows)]
+pub fn end_process(pid: u32, start: &str, ms: u32) -> Option<bool> {
+    use win::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let alive = !start.is_empty() && start_of(h) == start && !wait_handle(h, 0);
+        let ended = alive.then(|| {
+            TerminateProcess(h, 1);
+            wait_handle(h, ms)
+        });
+        CloseHandle(h);
+        ended
+    }
+}
+
+#[cfg(windows)]
+pub fn boot_id() -> String {
+    String::new()
+}
+
 /// Make this process's std handles non-inheritable (Python's close_fds): children always get
 /// explicit stdio, and a detached runner must not keep the launching shell's pipes open (a
 /// caller capturing `start --detach` output would otherwise wait for the whole run).
@@ -376,6 +416,203 @@ pub fn setsid() {
     }
     unsafe {
         setsid();
+    }
+}
+
+// ------------------------------------------------------------------------- process groups (POSIX)
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Signal a whole process group.
+#[cfg(unix)]
+pub fn killpg(pgid: u32, sig: i32) {
+    if pgid > 1 {
+        unsafe {
+            kill(-(pgid as i32), sig);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn kill_one(pid: u32, sig: i32) {
+    if pid > 1 {
+        unsafe {
+            kill(pid as i32, sig);
+        }
+    }
+}
+
+/// The processes of a group that still run (no zombies) as (process id, start time). The start time
+/// is "" when this user may not read it. A group that exists but shows no process counts as one
+/// process with an unknown start time.
+#[cfg(unix)]
+pub fn group_members(pgid: u32) -> Vec<(u32, String)> {
+    const ESRCH: i32 = 3;
+    let gone = || unsafe { kill(-(pgid as i32), 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH);
+    if gone() {
+        return vec![];
+    }
+    let all = procs::group(pgid);
+    if all.is_empty() && !gone() {
+        return vec![(pgid, String::new())];
+    }
+    all.into_iter().filter(|m| m.2).map(|m| (m.0, m.1)).collect()
+}
+
+/// The processes that started with an environment entry for which `f` is true, as far as this user may
+/// read it. macOS hides the environment of its own programs, such as /bin/sh.
+#[cfg(unix)]
+pub fn find_by_env(f: &dyn Fn(&[u8]) -> bool) -> Vec<u32> {
+    procs::all().into_iter().filter(|p| procs::environ(*p).split(|c| *c == 0).any(f)).collect()
+}
+
+#[cfg(unix)]
+pub use procs::{boot_id, start_time};
+
+/// /proc.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod procs {
+    pub fn boot_id() -> String {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_string()
+    }
+
+    /// (state, group, start time in clock ticks since boot)
+    fn stat(pid: &str) -> Option<(String, String, String)> {
+        let b = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let s = String::from_utf8_lossy(&b);
+        let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect(); // the name before it can hold anything
+        Some((f.first()?.to_string(), f.get(2)?.to_string(), f.get(19)?.to_string()))
+    }
+
+    pub fn start_time(pid: u32) -> String {
+        stat(&pid.to_string()).map(|s| s.2).unwrap_or_default()
+    }
+
+    /// A process whose first thread has ended looks like a zombie while its other threads still run.
+    fn alive(pid: &str, state: &str) -> bool {
+        let ended = |s: &str| matches!(s, "Z" | "X");
+        !ended(state) || std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|d| {
+            d.flatten().any(|t| stat(&format!("{pid}/task/{}", t.file_name().to_string_lossy())).is_some_and(|s| !ended(&s.0)))
+        })
+    }
+
+    pub fn all() -> Vec<u32> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()
+    }
+
+    /// (process id, start time, still runs)
+    pub fn group(pgid: u32) -> Vec<(u32, String, bool)> {
+        let want = pgid.to_string();
+        all().into_iter().filter_map(|pid| {
+            let name = pid.to_string();
+            let (state, group, start) = stat(&name)?;
+            (group == want).then(|| (pid, start, alive(&name, &state)))
+        }).collect()
+    }
+
+    pub fn environ(pid: u32) -> Vec<u8> {
+        std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default()
+    }
+}
+
+/// libproc and sysctl.
+#[cfg(target_os = "macos")]
+mod procs {
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn proc_listpids(kind: u32, info: u32, buf: *mut c_void, size: i32) -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buf: *mut c_void, size: i32) -> i32;
+        fn sysctl(name: *mut i32, n: u32, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> i32;
+        fn sysctlbyname(name: *const u8, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> i32;
+    }
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PROC_PIDTBSDINFO: i32 = 3;
+    const CTL_KERN: i32 = 1;
+    const KERN_ARGMAX: i32 = 8;
+    const KERN_PROCARGS2: i32 = 49;
+    const ESRCH: i32 = 3;
+
+    pub fn boot_id() -> String {
+        let mut b = [0u8; 64];
+        let mut n = b.len();
+        let rc = unsafe { sysctlbyname(b"kern.bootsessionuuid\0".as_ptr(), b.as_mut_ptr().cast(), &mut n, std::ptr::null_mut(), 0) };
+        if rc != 0 {
+            return String::new();
+        }
+        String::from_utf8_lossy(&b[..n]).trim_end_matches('\0').to_string()
+    }
+
+    /// Start time in microseconds. Err: the error number (ESRCH also for a zombie).
+    fn start(pid: u32) -> Result<String, i32> {
+        let mut b = [0u64; 17]; // struct proc_bsdinfo, 136 bytes; pbi_start_tvsec and _tvusec are the last 16
+        let size = std::mem::size_of_val(&b) as i32;
+        if unsafe { proc_pidinfo(pid as i32, PROC_PIDTBSDINFO, 0, b.as_mut_ptr().cast(), size) } != size {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        Ok((b[15] * 1_000_000 + b[16]).to_string())
+    }
+
+    pub fn start_time(pid: u32) -> String {
+        start(pid).unwrap_or_default()
+    }
+
+    /// Empty also when it fails.
+    fn list(kind: u32, info: u32) -> Vec<u32> {
+        let mut pids = vec![0i32; 4096];
+        loop {
+            let size = (pids.len() * 4) as i32;
+            let got = unsafe { proc_listpids(kind, info, pids.as_mut_ptr().cast(), size) };
+            if got < size {
+                pids.truncate(got.max(0) as usize / 4);
+                return pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect();
+            }
+            pids.resize(pids.len() * 2, 0);
+        }
+    }
+
+    pub fn all() -> Vec<u32> {
+        list(PROC_ALL_PIDS, 0)
+    }
+
+    /// (process id, start time, still runs)
+    pub fn group(pgid: u32) -> Vec<(u32, String, bool)> {
+        list(PROC_PGRP_ONLY, pgid).into_iter().map(|p| match start(p) {
+            Ok(s) => (p, s, true),
+            Err(e) => (p, String::new(), e != ESRCH),
+        }).collect()
+    }
+
+    pub fn environ(pid: u32) -> Vec<u8> {
+        unsafe {
+            let mut max = 0i32;
+            let mut n = std::mem::size_of::<i32>();
+            if sysctl([CTL_KERN, KERN_ARGMAX].as_mut_ptr(), 2, (&mut max as *mut i32).cast(), &mut n, std::ptr::null_mut(), 0) != 0 {
+                return vec![];
+            }
+            let mut b = vec![0u8; max.max(0) as usize];
+            let mut n = b.len();
+            if sysctl([CTL_KERN, KERN_PROCARGS2, pid as i32].as_mut_ptr(), 3, b.as_mut_ptr().cast(), &mut n, std::ptr::null_mut(), 0) != 0 {
+                return vec![];
+            }
+            b.truncate(n);
+            after_args(&b).unwrap_or_default().to_vec()
+        }
+    }
+
+    /// The layout is: number of arguments, program path, zeros, arguments, environment.
+    fn after_args(b: &[u8]) -> Option<&[u8]> {
+        let argc = i32::from_ne_bytes(b.get(..4)?.try_into().ok()?);
+        let mut at = 4 + b[4..].iter().position(|c| *c == 0)?;
+        at += b[at..].iter().position(|c| *c != 0)?;
+        for _ in 0..argc {
+            at += b[at..].iter().position(|c| *c == 0)? + 1;
+        }
+        b.get(at..)
     }
 }
 

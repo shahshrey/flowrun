@@ -1716,6 +1716,349 @@ class AbortResume(Base):
         self.assertNotIn("EDITED-TEXT", c[1]["prompt"])
         self.assertEqual(self.final("r")["status"], "passed")
 
+    def test_resume_never_runs_beside_a_leftover(self):
+        """The first try of each step would write "first" after 10 s. The second writes "second" and
+        outlasts that moment, so a leftover that is still alive adds its "first"."""
+        cmd = self.pyscript("cmd", """
+            import os, time
+            out = os.path.join(os.environ["RUN_DIR"], "cmd.txt")
+            started = out + ".started"
+            again = os.path.exists(started)
+            open(started, "w").close()
+            if again:
+                open(out, "a").write("second\\n")
+            time.sleep(12 if again else 10)
+            if not again:
+                open(out, "a").write("first\\n")
+        """)
+        self.flow("lo", f"""
+            flow = "lo"
+            [[steps]]
+            id = "done"
+            {AGENT}
+            [[steps]]
+            id = "agent"
+            after = ["done"]
+            {AGENT}
+            [[steps]]
+            id = "cmd"
+            after = ["done"]
+            [steps.run]
+            command = ["{cmd}"]
+            [[steps]]
+            id = "batch"
+            after = ["done"]
+            [steps.for_each]
+            flow = "item"
+            items = "{self.home.as_posix()}/items.json"
+        """)
+        self.flow("item", f"""
+            flow = "item"
+            [[steps]]
+            id = "item"
+            {AGENT}
+        """)
+        (self.home / "items.json").write_text("[1]", encoding="utf-8")
+        self.plan({step: [{"sleep": 10, "append": {f"{step}.txt": "first\n"}},
+                          {"append": {f"{step}.txt": "second\n"}, "sleep_after": 12}] for step in ("agent", "item")})
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("lo", "r", "--detach"))
+        self.wait_for(lambda: self.calls("agent") and self.calls("item") and (run / "cmd.txt.started").exists(), 30, "all steps started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(len(self.calls("done")), 1, "finished steps are not repeated")
+        for step, d in (("agent", run), ("cmd", run), ("item", self.runs / "r.1")):
+            with self.subTest(step=step):
+                self.assertEqual((d / f"{step}.txt").read_text(encoding="utf-8").split(), ["second"],
+                                 "the leftover of the killed run was alive beside the resumed step")
+
+    def test_resume_ends_what_a_dead_leftover_left_behind(self):
+        """The command itself is gone when the run is resumed, but two processes it started are not:
+        one in its process group, and one in a session of its own, like the tools of an agent."""
+        cmd = self.pyscript("cmd", """
+            import os, subprocess, sys, time
+            out = os.path.join(os.environ["RUN_DIR"], "out.txt")
+            if os.path.exists(out + ".started"):
+                open(out, "a").write("second\\n")
+                time.sleep(12)
+                sys.exit(0)
+            code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+            subprocess.Popen([sys.executable, "-c", code, out])
+            subprocess.Popen([sys.executable, "-c", code, out], start_new_session=True)
+            open(out + ".started", "w").write(str(os.getpid()))
+            while not os.path.exists(out + ".leave"):
+                time.sleep(0.05)
+        """)
+        self.flow("gc", f"""
+            flow = "gc"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{cmd}"]
+        """)
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("gc", "r", "--detach"))
+        self.wait_for(lambda: (run / "out.txt.started").exists() and (run / "out.txt.started").read_text(), 30, "the command started")
+        crash(pid)
+        (run / "out.txt.leave").touch()
+        time.sleep(1.0)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual((run / "out.txt").read_text(encoding="utf-8").split(), ["second"])
+
+    def test_resume_ends_a_run_inside_the_step_but_not_a_detached_one(self):
+        work = self.pyscript("work", """
+            import os, signal, sys, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            out = os.path.join(os.environ["FLOW_HOME"], sys.argv[1])
+            open(out + ".started", "w").close()
+            time.sleep(10)
+            open(out, "w").close()
+        """)
+        outer = self.pyscript("outer", """
+            import os, subprocess, sys, time
+            if os.path.exists(os.path.join(os.environ["FLOW_HOME"], "inner.started")):
+                time.sleep(12)
+                sys.exit(0)
+            subprocess.run([os.environ["FLOWRUN"], "start", "work", "--var", "out=free", "--run-id", "free", "--detach"], check=True)
+            subprocess.run([os.environ["FLOWRUN"], "start", "work", "--var", "out=inner", "--run-id", "inner"])
+        """)
+        self.flow("work", f"""
+            flow = "work"
+            [vars]
+            out = ""
+            [[steps]]
+            id = "w"
+            [steps.run]
+            command = ["{work}", "{{{{out}}}}"]
+        """)
+        self.flow("outer", f"""
+            flow = "outer"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{outer}"]
+        """)
+        pid = self.detached_pid(self.start("outer", "r", "--detach"))
+        self.wait_for(lambda: all((self.home / f"{x}.started").exists() for x in ("free", "inner")), 30, "both inner runs started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertFalse((self.home / "inner").exists(), "the run inside the step was alive beside the resumed step")
+        if os.name != "nt":  # there, a detached run inside a step ends with the step's Job Object
+            self.assertEqual(self.wait_run("free"), "passed")
+            self.assertTrue((self.home / "free").exists())
+
+    def test_resume_after_abort_ends_work_in_its_own_session(self):
+        """An abort does not reach such work. The resumed step must not run beside it, but what a
+        finished step left behind on purpose stays."""
+        cmd = self.pyscript("cmd", """
+            import os, subprocess, sys, time
+            out = os.path.join(os.environ["RUN_DIR"], sys.argv[1])
+            if os.path.exists(out + ".started"):
+                open(out, "a").write("second\\n")
+                time.sleep(12)
+                sys.exit(0)
+            code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+            p = subprocess.Popen([sys.executable, "-c", code, out], start_new_session=True)
+            open(out + ".started", "w").close()
+            if sys.argv[1] == "work":
+                p.wait()
+        """)
+        self.flow("ss", f"""
+            flow = "ss"
+            [[steps]]
+            id = "serve"
+            [steps.run]
+            command = ["{cmd}", "serve"]
+            [[steps]]
+            id = "work"
+            after = ["serve"]
+            [steps.run]
+            command = ["{cmd}", "work"]
+        """)
+        run = self.runs / "r"
+        self.detached_pid(self.start("ss", "r", "--detach"))
+        self.wait_for(lambda: (run / "work.started").exists(), 30, "the second step started")
+        self.assertEqual(self.cli("abort", "r").returncode, 0)
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual((run / "work").read_text(encoding="utf-8").split(), ["second"])
+        if os.name != "nt":  # there, everything ends with the step's Job Object
+            self.assertEqual((run / "serve").read_text(encoding="utf-8").split(), ["first"])
+
+    def test_resume_keeps_a_server_for_the_check_and_ends_it_before_the_step_repeats(self):
+        """The command leaves a server in its own session, and flowrun dies during the check. The
+        resumed check still needs that server; the second try of the command must not run beside it."""
+        serve = self.pyscript("serve", """
+            import os, subprocess, sys
+            d = os.environ["RUN_DIR"]
+            n = len([x for x in os.listdir(d) if x.startswith("beat")]) + 1
+            if n == 2:
+                size = os.path.getsize(d + "/beat1")
+                import time; time.sleep(1)
+                open(d + "/second.txt", "w").write("alive" if os.path.getsize(d + "/beat1") > size else "ended")
+            code = "import sys, time\\nend = time.time() + 40\\nwhile time.time() < end:\\n  open(sys.argv[1], 'a').write('x'); time.sleep(0.1)"
+            subprocess.Popen([sys.executable, "-c", code, d + f"/beat{n}"], start_new_session=True)
+            while not os.path.exists(d + f"/beat{n}"):
+                pass
+        """)
+        check = self.pyscript("check", """
+            import os, sys, time
+            d = os.environ["RUN_DIR"]
+            tries = open(d + "/checks.txt", "a+")
+            tries.write("x"); tries.flush(); tries.seek(0)
+            n = len(tries.read())
+            if n == 1:
+                time.sleep(60)
+            if n == 2:
+                size = os.path.getsize(d + "/beat1")
+                time.sleep(1)
+                open(d + "/first.txt", "w").write("alive" if os.path.getsize(d + "/beat1") > size else "ended")
+                sys.exit(1)
+        """)
+        self.flow("sv", f"""
+            flow = "sv"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{serve}"]
+            [steps.check]
+            command = ["{check}"]
+            max_attempts = 2
+        """)
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("sv", "r", "--detach"))
+        self.wait_for(lambda: (run / "checks.txt").exists() and (run / "checks.txt").stat().st_size, 30, "the check started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        if os.name != "nt":  # there, the server ends with the command's Job Object
+            self.assertEqual((run / "first.txt").read_text(), "alive", "the check still needs the server")
+        self.assertEqual((run / "second.txt").read_text(), "ended", "the command ran beside what its first try left")
+
+    @unittest.skipIf(os.name == "nt", "the step's Job Object ends everything it started")
+    def test_resume_from_a_shell_of_the_step_is_refused_and_loses_nothing(self):
+        cmd = self.pyscript("cmd", """
+            import os, subprocess, sys, time
+            d = os.environ["RUN_DIR"]
+            if os.path.exists(d + "/started"):
+                sys.exit(0)
+            code = '''
+            import os, subprocess, sys, time
+            d = sys.argv[1]
+            while not os.path.exists(d + "/go"):
+                time.sleep(0.05)
+            p = subprocess.run([os.environ["FLOWRUN"], "resume", "r", "--force"], capture_output=True, text=True)
+            open(d + "/tmp", "w").write(f"{p.returncode} {p.stderr}")
+            os.rename(d + "/tmp", d + "/inside")
+            time.sleep(60)
+            '''
+            import textwrap
+            subprocess.Popen([sys.executable, "-c", textwrap.dedent(code), d], start_new_session=True)
+            open(d + "/started", "w").close()
+            time.sleep(60)
+        """)
+        self.flow("in", f"""
+            flow = "in"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{cmd}"]
+        """)
+        run = self.runs / "r"
+        self.detached_pid(self.start("in", "r", "--detach"))
+        self.wait_for(lambda: (run / "started").exists(), 30, "the step started")
+        self.cli("abort", "r")
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        (run / "go").touch()
+        self.wait_for(lambda: (run / "inside").exists(), 30, "the resume inside the step's shell")
+        self.assertRegex((run / "inside").read_text(encoding="utf-8"), "^4 run is busy: .* started by step a ")
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(self.final("r")["by"]["a"]["status"], "passed")
+
+    def test_a_question_is_not_asked_beside_its_earlier_try(self):
+        ask = self.pyscript("ask", """
+            import os, subprocess, sys
+            out = os.path.join(os.environ["RUN_DIR"], "q.txt")
+            if os.path.exists(out + ".started"):
+                import time
+                open(out, "a").write("second\\n")
+                time.sleep(12)
+                print('{"value": true, "probability": 1}')
+                sys.exit(0)
+            code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+            p = subprocess.Popen([sys.executable, "-c", code, out], start_new_session=True)
+            open(out + ".started", "w").close()
+            p.wait()
+        """)
+        (self.agents / "agents.toml").write_text(AGENTS_TOML + f'[decisions]\nprovider = "command"\ncommand = ["{ask}"]\n', encoding="utf-8")
+        self.flow("qu", f"""
+            flow = "qu"
+            [[steps]]
+            id = "a"
+            {AGENT}
+            [steps.check]
+            question = "Is it good?"
+            text = "yes"
+        """)
+        run = self.runs / "r"
+        self.detached_pid(self.start("qu", "r", "--detach"))
+        self.wait_for(lambda: (run / "q.txt.started").exists(), 30, "the question was asked")
+        self.cli("abort", "r")
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual(len(self.calls("a")), 1, "the finished work is not repeated")
+        self.assertEqual((run / "q.txt").read_text(encoding="utf-8").split(), ["second"])
+
+    def test_resumed_loop_ends_old_work_before_the_next_pass(self):
+        """Step a passed and left work in its own session. flowrun dies in step b, and after the resume
+        the loop's check asks for another pass, which starts a again."""
+        once = self.pyscript("once", """
+            import os, subprocess, sys, time
+            f = os.path.join(os.environ["RUN_DIR"], sys.argv[1])
+            again = os.path.exists(f + ".started")
+            open(f + ".started", "w").close()
+            if sys.argv[1] == "a" and again:
+                open(f, "a").write("second\\n")
+                time.sleep(12)
+            elif sys.argv[1] == "a":
+                code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+                subprocess.Popen([sys.executable, "-c", code, f], start_new_session=True)
+            elif sys.argv[1] == "b" and not again:
+                time.sleep(60)
+            elif sys.argv[1] == "check" and not again:
+                sys.exit(1)
+        """)
+        self.flow("lp", f"""
+            flow = "lp"
+            [[steps]]
+            id = "loop"
+            [steps.check]
+            command = ["{once}", "check"]
+            max_attempts = 2
+            [[steps.loop]]
+            id = "a"
+            [steps.loop.run]
+            command = ["{once}", "a"]
+            [[steps.loop]]
+            id = "b"
+            after = ["a"]
+            [steps.loop.run]
+            command = ["{once}", "b"]
+        """)
+        run = self.runs / "r"
+        pid = self.detached_pid(self.start("lp", "r", "--detach"))
+        self.wait_for(lambda: (run / "b.started").exists(), 30, "step b started")
+        crash(pid)
+        p = self.cli("resume", "r")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual((run / "a").read_text(encoding="utf-8").split(), ["second"])
+
     def test_resume_of_finished_run_reruns_nothing(self):
         self.flow("s", f"""
             flow = "s"
