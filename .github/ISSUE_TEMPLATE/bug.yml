@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in flowrun does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This report is public.** Before you paste anything, remove passwords, API keys and other secrets, and prompts or file contents that you want to keep private. Logs can contain all of these.
+
+        For a security problem, read [this](https://github.com/shahshrey/flowrun/blob/main/CONTRIBUTING.md#security-problems) first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What went wrong?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: flowrun version
+      description: The output of `flowrun --version`. If you built it yourself, add the commit.
+      placeholder: flowrun 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Ubuntu 24.04, macOS 15 on Apple silicon, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent tool and its version
+      description: The output of `claude --version`, `codex --version` or `copilot --version`. Write "none" if no agent was used.
+      placeholder: 2.1.277 (Claude Code)
+    validations:
+      required: true
+  - type: textarea
+    id: flow
+    attributes:
+      label: Flow file
+      description: The smallest flow that shows the problem, and the parts of `agents/agents.toml` and `flowrun.toml` that it needs. Leave this empty if the problem has nothing to do with a flow.
+      render: toml
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and output
+      description: The command you ran and everything it printed. If a run failed, add the output of `flowrun status <run id>` and `flowrun logs <run id>`.
+      render: text
+    validations:
+      required: true
