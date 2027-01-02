@@ -16,6 +16,8 @@ pub enum Error {
     /// ContainmentError: the child never ran
     #[allow(dead_code)]
     Containment(String),
+    /// The program of an agent, command or check was not found -> exit 2
+    Missing(String),
     /// flowrun.toml problem -> "config error: ..." exit 2
     Config(String),
     /// anything else: I/O, SQLite and value errors
@@ -26,7 +28,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Flow(m) | Error::LockHeld(m) | Error::Policy(m) | Error::Exists(m) | Error::NotReady(m)
-            | Error::Containment(m) | Error::Config(m) | Error::Other(m) => f.write_str(m),
+            | Error::Containment(m) | Error::Missing(m) | Error::Config(m) | Error::Other(m) => f.write_str(m),
         }
     }
 }

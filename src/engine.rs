@@ -533,6 +533,9 @@ impl Engine {
         let vars_j = J::Object(vars.iter().map(|(k, v)| (k.clone(), J::String(v.clone()))).collect::<Map<_, _>>());
         let _lock = FileLock::acquire(&self.cfg.runs_root.join(".locks").join(format!("{rid}.create.lock")))?;
         let st = self.state()?;
+        if parent.is_none() && st.run(&rid)?.is_none() {
+            self.check_first_agents(&f.steps, &self.env(&run_dir, &rid, "", &[]))?;
+        }
         st.reserve_run(&rid, &f.name, &vars_j, &run_dir_s, parent, parent_step, item_index)?;
         st.set_limits(&rid, &f.limits)?;
         st.set_no_cost(&rid, &self.no_cost(&f))?;
@@ -562,6 +565,18 @@ impl Engine {
         }
         st.publish_run(&rid, &json!({"flow": f.name, "vars": vars_j}))?;
         Ok(rid)
+    }
+
+    /// Refuse a run that is certain to fail at once because an agent's program is missing. Only steps that
+    /// start first count: a later step may not be needed, or a step before it may install the program.
+    fn check_first_agents(&self, steps: &[Step], env: &[(String, String)]) -> R<()> {
+        for s in steps.iter().filter(|s| s.after.is_empty() && s.when.is_none() && !s.is_finally()) {
+            if let Some(why) = s.agent().and_then(|a| self.spec_for(a, &s.cli)).and_then(|spec| ag::missing_tool(&spec, env)) {
+                return Err(Error::Missing(why));
+            }
+            self.check_first_agents(&s.loop_steps, env)?;
+        }
+        Ok(())
     }
 
     pub fn snapshot_flow(&self, rid: &str) -> R<Arc<Flow>> {
@@ -1067,9 +1082,13 @@ impl Engine {
         let path = format!("{prefix}{}", s.id);
         let r = self.render_step(rid, s, prefix).and_then(|s| self.run_step(rid, run_dir, &s, prefix, feedback));
         if let Err(e) = r {
-            let st = self.st();
-            st.event(rid, Some(&path), "engine_error", &format!("Traceback: {e}"))?;
-            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(format!("engine error: {e}"))])?;
+            let reason = if let Error::Missing(m) = e {
+                m
+            } else {
+                self.st().event(rid, Some(&path), "engine_error", &format!("Traceback: {e}"))?;
+                format!("engine error: {e}")
+            };
+            self.finish(rid, &path, "failed", &[F::FailureClass("hard".into()), F::Reason(reason)])?;
         }
         Ok(())
     }
@@ -1487,7 +1506,10 @@ impl Engine {
         let log = unique(&run_dir.join("logs").join(format!("{}.{tag}.decision.log", pyfmt::safe_name(path))));
         let r = {
             let _slot = self.global_sem.as_ref().map(|g| g.acquire(&|| abort.is_some_and(|f| f())));
-            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, &[]), run_dir, timeout, &log, abort)?
+            ag::run_process(&cmd, Some(&stdin), &self.env(run_dir, rid, path, &[]), run_dir, timeout, &log, abort).map_err(|e| match e {
+                Error::Missing(_) => Error::Missing(ag::decider_missing(&self.decider, &cmd[0])),
+                e => e,
+            })?
         };
         let reply = if r.timed_out {
             Err(format!("timed out after {timeout:.0}s"))

@@ -535,6 +535,71 @@ fn shim_targets(text: &str) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------------------- programs that are missing
+fn env_path(env: &[(String, String)]) -> Option<&str> {
+    env.iter().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" }).map(|(_, v)| v.as_str())
+}
+
+/// How to install an agent CLI, as its maker documents it.
+fn install_command(tool: &str) -> &'static str {
+    match (tool, cfg!(windows)) {
+        ("claude", false) => "curl -fsSL https://claude.ai/install.sh | bash",
+        ("claude", true) => "winget install Anthropic.ClaudeCode",
+        ("codex", false) => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        ("codex", true) => "powershell -ExecutionPolicy ByPass -c \"irm https://chatgpt.com/codex/install.ps1 | iex\"",
+        (_, false) => "curl -fsSL https://gh.io/copilot-install | bash",
+        (_, true) => "winget install GitHub.Copilot",
+    }
+}
+
+fn not_found(program: &str) -> String {
+    let has_dir = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+    format!("{program} {}", if has_dir { "does not exist" } else { "is not installed or not on PATH" })
+}
+
+/// What to do when the program of this agent is not there. The command to copy comes last.
+fn agent_missing(spec: &AgentSpec, program: &str) -> String {
+    let others: Vec<String> = PROVIDERS.iter().filter(|p| **p != spec.provider && **p != "command").map(|p| format!("--provider {p}")).collect();
+    let others = others.join(" or ");
+    if spec.provider == "command" {
+        return format!("{}. Install it, or correct the command of agent {}. Have another tool? Add {others}", not_found(program), spec.name);
+    }
+    format!("{}. Have another tool? Add {others}. To install {program}: {}", not_found(program), install_command(program))
+}
+
+/// The same for a decision model, which `--provider` does not change.
+pub fn decider_missing(d: &Decider, program: &str) -> String {
+    if d.provider == "command" {
+        return format!("{}. Install it, or correct the command in agents.toml [decisions]", not_found(program));
+    }
+    format!("{}. Questions to a decision model need it, or a command of your own in agents.toml [decisions]. To install {program}: {}",
+            not_found(program), install_command(program))
+}
+
+/// Why this agent cannot start, if its program is certainly missing. In doubt None: then starting it tells.
+pub fn missing_tool(spec: &AgentSpec, env: &[(String, String)]) -> Option<String> {
+    let program = if spec.provider == "command" { spec.command.first()? } else { &spec.provider };
+    let path = env_path(env)?; // without one, the system has a default
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    if cfg!(windows) {
+        // it also looks on flowrun's own PATH and next to flowrun.exe
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH")?));
+        dirs.push(std::env::current_exe().ok()?.parent()?.to_path_buf());
+    }
+    dirs.retain(|d| !d.as_os_str().is_empty());
+    // a relative folder starts where the agent runs; a file that cannot be run has an error of its own
+    let in_doubt = |d: &PathBuf| !d.is_absolute() || d.join(program).exists() || (cfg!(windows) && d.join(format!("{program}.exe")).exists());
+    let found = which(program, Some(path)).is_some() || dirs.iter().any(in_doubt);
+    (!found).then(|| agent_missing(spec, program))
+}
+
+fn spawn_error(e: &std::io::Error) -> Error {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => Error::Missing(py_oserror(e)),
+        _ => Error::Other(py_oserror(e)),
+    }
+}
+
 // ---------------------------------------------------------------- process runner
 /// Python's OSError str for an io::Error: "[WinError N] Message" / "[Errno N] message".
 pub fn py_oserror(e: &std::io::Error) -> String {
@@ -664,7 +729,7 @@ pub fn popen_contained(mut cmd: Command, rec: &Record) -> R<Proc> {
             }
         };
         cmd.creation_flags(win::CREATE_NEW_PROCESS_GROUP | win::CREATE_SUSPENDED);
-        let mut child = cmd.spawn().map_err(|e| Error::Other(py_oserror(&e)))?;
+        let mut child = cmd.spawn().map_err(|e| spawn_error(&e))?;
         let h = child.as_raw_handle() as crate::sys::Handle;
         let mut job = job;
         if let Some(j) = &job {
@@ -704,7 +769,7 @@ pub fn popen_contained(mut cmd: Command, rec: &Record) -> R<Proc> {
         unsafe {
             cmd.pre_exec(move || writeln!(&f, "{}", std::process::id()));
         }
-        let child = cmd.spawn().map_err(|e| Error::Other(py_oserror(&e)))?;
+        let child = cmd.spawn().map_err(|e| spawn_error(&e))?;
         let _ = rec.line(&crate::sys::start_time(child.id())); // without it, the token still proves the process
         Ok(Proc { child, job: None })
     }
@@ -757,8 +822,7 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
         append(log_path, format!("\n=== {} not started (abort requested): {}\n", pyfmt::ymd_hms(pyfmt::now()), head(&joined, 500)).as_bytes());
         return Ok(ProcResult { rc: -1, stdout: String::new(), stderr: "not started: abort requested".into(), timed_out: false });
     }
-    let path_env = env.iter().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" }).map(|(_, v)| v.as_str());
-    let exe = resolve_exe(&cmd[0], path_env);
+    let exe = resolve_exe(&cmd[0], env_path(env));
     let out_path = with_suffix(log_path, ".out");
     let err_path = with_suffix(log_path, ".err");
     let stdin = match stdin_text {
@@ -854,7 +918,13 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
     })();
     let _ = std::fs::remove_file(&out_path);
     let _ = std::fs::remove_file(&err_path);
-    result
+    result.map_err(|e| match e {
+        Error::Missing(os) if !cwd.is_dir() => Error::Other(os),
+        Error::Missing(_) if std::fs::read(&exe).is_ok_and(|b| b.starts_with(b"#!")) => Error::Other(format!("{exe} exists, but the program in its first line (#!) does not")),
+        Error::Missing(os) if Path::new(&exe).is_file() => Error::Other(os),
+        Error::Missing(_) => Error::Missing(format!("{}. Install it, or correct the command", not_found(&cmd[0]))),
+        e => e,
+    })
 }
 
 /// (argv, stdin text) for one agent turn.
@@ -998,7 +1068,10 @@ pub fn run_agent(spec: &AgentSpec, prompt: &str, session_id: Option<&str>, env: 
     let (cmd, stdin) = agent_command(spec, prompt, &sid, resume, &pf)?;
     pyfmt::write_text(&pf, prompt)?;
     let t = timeout.filter(|t| *t != 0.0).unwrap_or(spec.timeout);
-    let r = run_process(&cmd, stdin.as_deref(), env, cwd, t, log_path, abort_check)?;
+    let r = run_process(&cmd, stdin.as_deref(), env, cwd, t, log_path, abort_check).map_err(|e| match e {
+        Error::Missing(_) => Error::Missing(agent_missing(spec, &cmd[0])),
+        e => e,
+    })?;
     let (got, cost, mut summary) = parse_result(spec, &r.stdout);
     if pystrip(&summary).is_empty() {
         summary = tail(pystrip(&r.stderr), 1500).to_string(); // some CLIs explain a failure only there
@@ -1042,6 +1115,46 @@ mod tests {
         assert_eq!(&cmd[i + 1..i + 3], &["WebFetch(domain:example.com)", "Bash(*curl*example.com*)"]);
         assert_eq!(stdin.as_deref(), Some("prompt"));
         assert_eq!(&cmd[..10], &["claude", "-p", "--output-format", "json", "--dangerously-skip-permissions", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--session-id", "sid"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_tool_is_missing_only_if_no_path_entry_can_have_it() {
+        let d = tmpdir();
+        let bin = d.join("my bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut spec = AgentSpec::new("writer", "command", "");
+        spec.command = vec!["no-such-agent".into()];
+        let missing = |spec: &AgentSpec, path: &str| missing_tool(spec, &[("PATH".into(), path.into())]);
+        let bin_s = pyfmt::pstr(&bin);
+        assert!(missing(&spec, &bin_s).unwrap().starts_with("no-such-agent is not installed or not on PATH. "));
+        assert_eq!(missing_tool(&spec, &[]), None, "the system has a default PATH");
+        assert_eq!(missing(&spec, "../../../bin"), None, "relative to where the agent runs");
+        let file = bin.join(if cfg!(windows) { "no-such-agent.exe" } else { "no-such-agent" });
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(missing(&spec, &bin_s), None, "not executable is another error");
+        if cfg!(windows) {
+            assert_eq!(missing(&spec, &format!("C:\\;\"{bin_s}\"")), None, "a quoted folder");
+        }
+        spec.command = vec![pyfmt::pstr(&file)];
+        assert_eq!(missing(&spec, &pyfmt::pstr(&d)), None);
+        std::fs::remove_file(&file).unwrap();
+        assert!(missing(&spec, &pyfmt::pstr(&d)).unwrap().contains(" does not exist. "));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_whose_interpreter_is_missing_is_not_called_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir();
+        let run = |text: &str| {
+            let p = d.join(format!("s{}", pyfmt::rand_u64()));
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            run_process(&[pyfmt::pstr(&p)], None, &env(), &d, 10.0, &d.join("a.log"), None).err().unwrap()
+        };
+        assert!(matches!(run("#!/no/such/sh\n"), Error::Other(m) if m.ends_with("exists, but the program in its first line (#!) does not")));
         let _ = std::fs::remove_dir_all(d);
     }
 

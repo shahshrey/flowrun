@@ -616,6 +616,19 @@ mod procs {
     }
 }
 
+#[cfg(unix)]
+pub fn is_root() -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn is_root() -> bool {
+    false
+}
+
 pub fn file_exists(p: &Path) -> bool {
     p.is_file()
 }

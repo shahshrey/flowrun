@@ -774,6 +774,10 @@ fn main() {
             eout(&format!("config error: {m}"));
             2
         }
+        Err(Error::Missing(m)) => {
+            eout(&format!("error: {m}"));
+            2
+        }
         Err(Error::Exists(m)) | Err(Error::NotReady(m)) => {
             eout(&m);
             2

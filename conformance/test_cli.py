@@ -916,6 +916,162 @@ class Starter(Base):
             self.assertEqual(live, [], str(f))
 
 
+# ===================================================================== programs that are missing
+class MissingPrograms(Base):
+    """No agent CLI is on PATH here, so none can start."""
+
+    def setUp(self):
+        super().setUp()
+        empty = self.home / "empty"
+        empty.mkdir()
+        self.env.update({"PATH": str(empty), "FLOW_PYTHON": PY})
+        self.ok = self.pyscript("ok", "print('ok')")
+
+    def no_run(self, p):
+        self.assertEqual(p.returncode, 2, p.out)
+        self.assertEqual(self.cli("status").stdout, "", "a refused start leaves no run")
+        self.assertFalse((self.runs / "r").exists())
+
+    def failed(self, rid, step) -> str:
+        d = self.final(rid)
+        self.assertEqual((d["status"], d["by"][step]["status"]), ("failed", "failed"))
+        for word in ("engine error", "No such file", "program not found"):
+            self.assertNotIn(word, d["reason"])
+        self.assertIn(d["by"][step]["reason"], d["reason"])
+        return d["by"][step]["reason"]
+
+    def test_start_names_the_missing_agent_cli_before_it_creates_a_run(self):
+        self.flow("s", f'flow = "s"\n[[steps]]\nid = "a"\n{AGENT}\n')
+        install = {"claude": ("https://claude.ai/install.sh", "Anthropic.ClaudeCode"),
+                   "codex": ("https://chatgpt.com/codex/install.sh", "https://chatgpt.com/codex/install.ps1"),
+                   "copilot": ("https://gh.io/copilot-install", "GitHub.Copilot")}
+        for tool, how in install.items():
+            with self.subTest(tool):
+                p = self.start("s", "r", "--provider", tool, expect=None)
+                self.no_run(p)
+                self.assertEqual(len(p.out.splitlines()), 1, p.out)
+                self.assertIn(f"error: {tool} is not installed or not on PATH.", p.stderr)
+                self.assertIn(how[os.name == "nt"], p.stderr)
+                for other in install:
+                    self.assertEqual(f"--provider {other}" in p.stderr, other != tool, p.stderr)
+        self.no_run(self.start("s", "r", "--detach", "--provider", "claude", expect=None))
+        self.start("s", "used")
+        p = self.start("s", "used", "--provider", "claude", expect=2)
+        self.assertIn("run used already exists", p.stderr)
+
+    def test_start_names_the_missing_command_of_an_agent(self):
+        self.flow("s", f'flow = "s"\n[[steps]]\nid = "l"\n[[steps.loop]]\nid = "a"\n{AGENT}\n[steps.check]\ncommand = ["{self.ok}"]\n')
+        for program, problem in (("no-such-agent", "is not installed or not on PATH"), ((self.home / "gone" / "agent").as_posix(), "does not exist")):
+            with self.subTest(program):
+                p = self.start("s", "r", expect=None, env={"FLOW_AGENT_COMMAND": json.dumps([program])})
+                self.no_run(p)
+                self.assertIn(f"error: {program} {problem}. Install it, or correct the command of agent worker.", p.stderr)
+                self.assertIn("--provider claude or --provider codex or --provider copilot", p.stderr)
+
+    def test_a_file_that_is_no_program_is_not_called_missing(self):
+        self.flow("s", f'flow = "s"\n[[steps]]\nid = "a"\n{AGENT}\n')
+        (self.home / "notes").write_text("no program", encoding="utf-8")
+        self.start("s", "r", expect=1, env={"FLOW_AGENT_COMMAND": json.dumps([(self.home / "notes").as_posix()])})
+        why = self.final("r")["by"]["a"]["reason"]
+        self.assertNotIn("does not exist", why)
+        self.assertNotIn("not installed", why)
+
+    def test_a_later_agent_fails_with_the_same_message(self):
+        """A step before it may install the program, so start does not refuse the run."""
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{self.ok}"]
+            [[steps]]
+            id = "b"
+            after = ["a"]
+            {AGENT}
+        """)
+        self.start("s", "r", "--provider", "codex", expect=1)
+        self.assertEqual(self.final("r")["by"]["a"]["status"], "passed")
+        why = self.failed("r", "b")
+        self.assertTrue(why.startswith("codex is not installed or not on PATH. Have another tool? Add --provider claude or --provider copilot."), why)
+
+    def test_an_agent_that_an_earlier_step_installs_or_that_is_not_needed(self):
+        nt = os.name == "nt"
+        tool = self.home / "bin" / ("late.cmd" if nt else "late")
+        text = f'@"{PY}" -X utf8 -I "{FAKE}" %*\r\n' if nt else f'#!/bin/sh\nexec "{PY}" -X utf8 -I "{FAKE}" "$@"\n'
+        put = self.pyscript("put", f"""
+            from pathlib import Path
+            p = Path({str(tool)!r})
+            p.parent.mkdir()
+            p.write_bytes({text.encode()!r})
+            p.chmod(0o755)
+        """)
+        env = {"FLOW_AGENT_COMMAND": json.dumps([tool.as_posix()])}
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "never"
+            when = "a == b"
+            {AGENT}
+            [[steps]]
+            id = "put"
+            [steps.run]
+            command = ["{put}"]
+            [[steps]]
+            id = "b"
+            after = ["put"]
+            {AGENT}
+        """)
+        self.start("s", "r", env=env)
+        d = self.final("r")
+        self.assertEqual({k: v["status"] for k, v in d["by"].items()}, {"never": "not_needed", "put": "passed", "b": "passed"})
+
+    def test_a_missing_reviewer_and_a_missing_decision_model(self):
+        self.flow("s", f"""
+            flow = "s"
+            [[steps]]
+            id = "a"
+            [steps.run]
+            command = ["{self.ok}"]
+            [steps.check]
+            agent = "checker"
+            prompt = "ok?"
+            provider = "claude"
+        """)
+        self.start("s", "r", expect=1, env={"FLOW_PROVIDER": None})
+        self.assertTrue(self.failed("r", "a").startswith("claude is not installed or not on PATH. Have another tool? Add --provider codex"))
+        self.flow("d", """
+            flow = "d"
+            [[steps]]
+            id = "a"
+            [steps.decide]
+            question = "ok?"
+            text = "yes"
+        """)
+        self.start("d", "r2", expect=1)
+        why = self.failed("r2", "a")
+        self.assertTrue(why.startswith("copilot is not installed or not on PATH."), why)
+        self.assertIn("agents.toml [decisions]", why)
+        self.assertNotIn("--provider", why, "--provider does not change who answers questions")
+
+    def test_a_missing_program_of_a_command_step_or_check(self):
+        gone = (self.home / "gone" / "tool").as_posix()
+        for i, (run, check, bad) in enumerate((("no-such-tool", self.ok, "no-such-tool is not installed or not on PATH"),
+                                               (gone, self.ok, f"{gone} does not exist"),
+                                               (self.ok, "no-such-tool", "no-such-tool is not installed or not on PATH"))):
+            with self.subTest(run=run, check=check):
+                self.flow("s", f"""
+                    flow = "s"
+                    [[steps]]
+                    id = "a"
+                    [steps.run]
+                    command = ["{run}"]
+                    [steps.check]
+                    command = ["{check}"]
+                """)
+                self.start("s", f"r{i}", expect=1)
+                self.assertEqual(self.failed(f"r{i}", "a"), f"{bad}. Install it, or correct the command")
+
+
 # ===================================================================== agent checks
 class AgentChecks(Base):
     def test_author_sees_the_criteria_and_reviewer_sees_the_task(self):

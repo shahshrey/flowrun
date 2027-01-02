@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Fixed: on Linux and macOS, an agent or command kept running when flowrun itself was killed (`kill -9`, out of memory), and `resume` started the same step again beside it. `resume` now first ends what is left of the earlier step, with everything it started. This also covers work in a process group of its own that outlived Ctrl-C, `abort` or a time limit. If it cannot end it, or cannot be sure that flowrun started it, it starts nothing, names the processes and exits with code 4.
+- Fixed: when `claude`, `codex` or `copilot` was not installed, the first run ended with `engine error: [Errno 2] No such file or directory`. The error now names the missing tool, how to install it and `--provider` for another one. `start` finds this out before it creates a run if an agent step that starts first needs the tool. A missing program of a command step, a check or your own agent command is named too.
+- Fixed: without the SQLite library, `start` named the files of every system. It now names only the one for your system and, on Debian, Ubuntu and systems based on them, the command that installs it.
 
 ## 0.2.0
 
