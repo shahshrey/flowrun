@@ -1102,10 +1102,11 @@ class FreshProject(Base):
         f = self.home / "flows" / "review-loop.toml"
         created = f.read_text(encoding="utf-8") if f.exists() else None
         f.write_text(README[REVIEW_LOOP][0], encoding="utf-8")
+        self.start("review-loop", "r", "--var", "topic=tides")
         command = re.search(r"Run it with `flowrun (start [^`]*)`", (ROOT / "README.md").read_text(encoding="utf-8")).group(1)
         p = self.cli(*command.split())
         self.assertEqual(p.returncode, 0, p.out)
-        self.assertEqual(len(self.calls("write.check")), 1)
+        self.assertEqual(len(self.calls("write.check")), 2)
         self.assertEqual(created, README[REVIEW_LOOP][0])
 
     def test_readme_limits(self):
