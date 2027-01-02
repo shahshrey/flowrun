@@ -4,7 +4,7 @@ flowrun is a Rust command-line tool that runs multi-step AI-agent workflows writ
 
 ## Layout
 
-- `src/`: the program. The Design table in the README says what each module does. `src/engine_tests.rs` holds the engine tests.
+- `src/`: the program. The Design table in the README says what most modules do. `src/engine_tests.rs` holds the engine tests.
 - `conformance/test_cli.py`: black-box tests of the release binary. `conformance/bench.py` is a benchmark.
 - `flows/`, `agents/`, `checks/`, `scripts/`: the example flows and the files they use.
 - `outcome.py`: compiled into the binary by `src/engine.rs`.
