@@ -838,7 +838,7 @@ pub fn run_process(cmd: &[String], stdin_text: Option<&str>, env: &[(String, Str
             crate::sys::killpg(p.child.id(), 9);
         }
         if matches!(p.child.try_wait(), Ok(Some(_))) {
-            rec.remove();
+            rec.close(p.child.id());
         }
         drop(p); // closes the job handle (KILL_ON_JOB_CLOSE)
         let stdout = read_text_lossy(&out_path).unwrap_or_default();

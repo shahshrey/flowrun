@@ -9,6 +9,10 @@
 //! start time is the recorded one or if it carries our random token in its environment, which
 //! everything it starts inherits. One such process in the recorded group proves the whole group, since
 //! a group's id is not used again while the group has a member.
+//!
+//! When a step ends or is stopped, its group is killed, but what moved to another group or session may
+//! live on. The record then stays: if the step is repeated after a resume, they end first. What a
+//! finished step left behind, such as a server, is left alone.
 use crate::err::{Error, R};
 use crate::pyfmt::uuid4;
 use crate::sys;
@@ -51,6 +55,19 @@ impl Record {
         (&self.file).write_all(format!("{text}\n").as_bytes())
     }
 
+    /// The first process `pid` has ended and its group was killed.
+    pub fn close(self, pid: u32) {
+        #[cfg(unix)]
+        {
+            let group = sys::group_members(pid); // first: they are dying, and must not look like strays
+            if sys::find_by_env(&|e| carries(e, &self.token)).iter().any(|p| !group.iter().any(|m| m.0 == *p)) {
+                return;
+            }
+        }
+        let _ = pid;
+        self.remove();
+    }
+
     pub fn remove(self) {
         drop(self.file);
         let _ = std::fs::remove_file(&self.path);
@@ -78,8 +95,9 @@ fn parse(text: &str) -> Option<Saved> {
 
 /// End everything that the records in `logs` still name. The caller holds the run's lock. A child
 /// shares that lock until it becomes the command, so no record can still be waiting for its process id.
+/// `finished`: the step is not going to be repeated.
 /// Returns (step, process id) of what was alive; Error::LockHeld when something stays alive.
-pub fn end_all(logs: &Path) -> R<Vec<(String, u32)>> {
+pub fn end_all(logs: &Path, finished: &dyn Fn(&str) -> bool) -> R<Vec<(String, u32)>> {
     let dir = match std::fs::read_dir(logs) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -91,7 +109,11 @@ pub fn end_all(logs: &Path) -> R<Vec<(String, u32)>> {
         if path.extension().is_none_or(|x| x != "proc") {
             continue;
         }
-        if let Some(s) = parse(&String::from_utf8_lossy(&std::fs::read(&path)?)) {
+        if let Some(s) = parse(&String::from_utf8_lossy(&std::fs::read(&path)?)).filter(|s| !finished(&s.step)) {
+            #[cfg(unix)]
+            if std::env::var(TOKEN).is_ok_and(|v| carries(format!("{TOKEN}={v}").as_bytes(), &s.token)) {
+                return Err(Error::LockHeld(format!("this command was started by step {} of the run, which has to end first. Resume from another terminal", s.step)));
+            }
             match end(&s) {
                 Ok(true) => ended.push((s.step, s.pid)),
                 Ok(false) => {}
@@ -223,7 +245,7 @@ mod tests {
         let mut other = python(SLEEP);
         for (boot, start) in [(sys::boot_id(), "1".to_string()), ("an earlier boot".into(), if cfg!(windows) { "1".into() } else { start_time(&other) })] {
             let p = record(&logs, &boot, other.id(), &start);
-            assert_eq!(end_all(&logs).unwrap(), []);
+            assert_eq!(end_all(&logs, &|_| false).unwrap(), []);
             assert!(!p.exists(), "nothing of ours is left, so the record goes away");
             assert!(other.try_wait().unwrap().is_none(), "a process that flowrun did not start was ended");
         }
@@ -241,7 +263,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let p = record(&logs, &sys::boot_id(), ours.id(), &start_time(&ours));
-        assert_eq!(end_all(&logs).unwrap(), [("a".to_string(), ours.id())]);
+        assert_eq!(end_all(&logs, &|_| false).unwrap(), [("a".to_string(), ours.id())]);
         assert!(!p.exists());
         assert!(ours.try_wait().unwrap().is_some());
         let _ = std::fs::remove_dir_all(logs.parent().unwrap());
@@ -259,14 +281,14 @@ mod tests {
         first.wait().unwrap();
         let member: u32 = std::fs::read_to_string(&pidfile).unwrap().parse().unwrap();
         let p = record(&logs, &sys::boot_id(), first.id(), &start);
-        let Err(Error::LockHeld(why)) = end_all(&logs) else { panic!("the run must not go on") };
+        let Err(Error::LockHeld(why)) = end_all(&logs, &|_| false) else { panic!("the run must not go on") };
         assert!(why.contains(&format!("(pid {member})")) && why.contains(&pstr(&p)), "{why}");
         assert_eq!(sys::group_members(first.id()).iter().map(|m| m.0).collect::<Vec<_>>(), [member], "it still runs");
         sys::killpg(first.id(), 9);
         while !sys::group_members(first.id()).is_empty() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(end_all(&logs).unwrap(), []);
+        assert_eq!(end_all(&logs, &|_| false).unwrap(), []);
         assert!(!p.exists());
         let _ = std::fs::remove_dir_all(logs.parent().unwrap());
     }

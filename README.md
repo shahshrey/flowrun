@@ -227,11 +227,12 @@ Step status: `pending`, `running`, `passed`, `soft_failed`, `failed`, `skipped`,
 `resume` continues an interrupted run where it stopped. It does not repeat failed steps.
 
 If flowrun itself was killed (`kill -9`, out of memory), Windows ends its agents and commands with it (not
-with `FLOW_ALLOW_UNCONTAINED=1`). On Linux and macOS they run on, so `resume` first ends them and everything
-they started, and only then starts a step. It ends only processes that it can prove to be its own. If one stays
+with `FLOW_ALLOW_UNCONTAINED=1`). On Linux and macOS they run on, so `resume` first ends what unfinished steps
+left running, and only then starts a step. It ends only processes that it can prove to be its own. If one stays
 alive or is in doubt, `resume` starts nothing, names it and exits with code 4 (with `--detach`, the runner log
-says so). Runs that a step started with `--detach` go on. A process is not found if it left its step's process
-group and its environment was cleared or cannot be read, as for programs that are part of macOS.
+says so). What a finished step left behind goes on, and so do runs that a step started with `--detach`. A
+process is not found if it left its step's process group and its environment was cleared or cannot be read, as
+for programs that are part of macOS and programs that protect themselves from being read.
 
 Environment variables:
 - `FLOW_HOME`, `FLOW_CONFIG`, `FLOW_FLOWS_DIR`, `FLOW_AGENTS_DIR`, `FLOW_RUNS_ROOT`, `FLOW_PROVIDER`,

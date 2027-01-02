@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fixed: on Linux and macOS, an agent or command kept running when flowrun itself was killed (`kill -9`, out of memory), and `resume` started the same step again beside it. `resume` now first ends what is left of the earlier step, with everything it started. If it cannot end it, or cannot be sure that flowrun started it, it starts nothing, names the processes and exits with code 4.
+- Fixed: on Linux and macOS, an agent or command kept running when flowrun itself was killed (`kill -9`, out of memory), and `resume` started the same step again beside it. `resume` now first ends what is left of the earlier step, with everything it started. This also covers work in a process group of its own that outlived Ctrl-C, `abort` or a time limit. If it cannot end it, or cannot be sure that flowrun started it, it starts nothing, names the processes and exits with code 4.
 
 ## 0.2.0
 

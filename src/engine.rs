@@ -796,10 +796,13 @@ impl Engine {
         Ok(status)
     }
 
-    /// A runner that was killed can leave agents and commands running. End them, also those of the
-    /// runs below this one, before anything starts.
+    /// A runner that was killed or stopped can leave work of unfinished steps running. End it, also in
+    /// the runs below this one, before anything starts.
     fn end_leftovers(&self, rid: &str, run_dir: &Path) -> R<()> {
-        for (step, pid) in crate::leftover::end_all(&run_dir.join("logs"))? {
+        let all = self.st().step_statuses(rid)?;
+        // a reviewer runs as `<step>.check`
+        let finished = |step: &str| all.get(step).or_else(|| all.get(step.strip_suffix(".check")?)).is_some_and(|x| is_done(x));
+        for (step, pid) in crate::leftover::end_all(&run_dir.join("logs"), &finished)? {
             self.st().event_j(rid, Some(&step), "leftover_ended", &json!({"pid": pid}))?;
             self.say(&format!("{rid} {step}: ended what was still running from before flowrun stopped (pid {pid})"));
         }

@@ -1438,6 +1438,45 @@ class AbortResume(Base):
             self.assertEqual(self.wait_run("free"), "passed")
             self.assertTrue((self.home / "free").exists())
 
+    def test_resume_after_abort_ends_work_in_its_own_session(self):
+        """An abort does not reach such work. The resumed step must not run beside it, but what a
+        finished step left behind on purpose stays."""
+        cmd = self.pyscript("cmd", """
+            import os, subprocess, sys, time
+            out = os.path.join(os.environ["RUN_DIR"], sys.argv[1])
+            if os.path.exists(out + ".started"):
+                open(out, "a").write("second\\n")
+                time.sleep(12)
+                sys.exit(0)
+            code = "import sys, time; time.sleep(10); open(sys.argv[1], 'a').write('first\\\\n')"
+            p = subprocess.Popen([sys.executable, "-c", code, out], start_new_session=True)
+            open(out + ".started", "w").close()
+            if sys.argv[1] == "work":
+                p.wait()
+        """)
+        self.flow("ss", f"""
+            flow = "ss"
+            [[steps]]
+            id = "serve"
+            [steps.run]
+            command = ["{cmd}", "serve"]
+            [[steps]]
+            id = "work"
+            after = ["serve"]
+            [steps.run]
+            command = ["{cmd}", "work"]
+        """)
+        run = self.runs / "r"
+        self.detached_pid(self.start("ss", "r", "--detach"))
+        self.wait_for(lambda: (run / "work.started").exists(), 30, "the second step started")
+        self.assertEqual(self.cli("abort", "r").returncode, 0)
+        self.assertEqual(self.wait_run("r", timeout=30), "aborted")
+        p = self.cli("resume", "r", "--force")
+        self.assertEqual(p.returncode, 0, p.out)
+        self.assertEqual((run / "work").read_text(encoding="utf-8").split(), ["second"])
+        if os.name != "nt":  # there, everything ends with the step's Job Object
+            self.assertEqual((run / "serve").read_text(encoding="utf-8").split(), ["first"])
+
     def test_resume_of_finished_run_reruns_nothing(self):
         self.flow("s", f"""
             flow = "s"
